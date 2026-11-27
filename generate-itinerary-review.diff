@@ -1,0 +1,1597 @@
+﻿diff --git a/supabase/functions/generate-itinerary/index.ts b/supabase/functions/generate-itinerary/index.ts
+index e40d6b5..3c68673 100644
+--- a/supabase/functions/generate-itinerary/index.ts
++++ b/supabase/functions/generate-itinerary/index.ts
+@@ -1,5 +1,6 @@
+ import "@supabase/functions-js/edge-runtime.d.ts";
+ import { withSupabase } from "@supabase/server";
++import type { SupabaseClient } from "@supabase/supabase-js";
+ 
+ const GEMINI_API_URL =
+   "https://generativelanguage.googleapis.com/v1beta/interactions";
+@@ -9,12 +10,29 @@ const GEMINI_MODELS = [
+   "gemini-3.5-flash",
+ ];
+ 
+-const MAX_RECORDS = 8;
++const MAX_DESTINATION_SPOTS = 20;
++const MAX_DESTINATION_HOTELS = 15;
++const COUNTRY_PAGE_SIZE = 50;
++const MAX_COUNTRY_FETCH_SPOTS = 200;
++const MAX_COUNTRY_FETCH_HOTELS = 150;
+ const GEMINI_TIMEOUT_MS = 55000;
++const MAX_ATTEMPTS_PER_MODEL = 3;
+ const MAX_HISTORY_MESSAGES = 6;
+ const MAX_HISTORY_CHARS = 1200;
+ const MAX_ITINERARY_CONTEXT_CHARS = 10000;
+ 
++// This per-user limit is isolate-local and is not a guaranteed global rate limit.
++const USER_RATE_LIMIT_MAX = Number(Deno.env.get("USER_RPM_LIMIT") || "5");
++const USER_RATE_LIMIT_WINDOW_MS = 60_000;
++const userRequestTimestamps = new Map<string, number[]>();
++
++const corsHeaders: Record<string, string> = {
++  "Access-Control-Allow-Origin": "*",
++  "Access-Control-Allow-Headers":
++    "authorization, x-client-info, apikey, content-type",
++  "Access-Control-Allow-Methods": "POST, OPTIONS",
++};
++
+ type GeminiInteractionPart = {
+   type?: string;
+   text?: string;
+@@ -33,53 +51,647 @@ type GeminiInteractionResponse = {
+ type ItinerarySpot = {
+   id: string | number;
+   name: string;
++  category?: string | null;
++  description?: string | null;
++  location?: string | null;
++  city?: string | null;
++  province?: string | null;
+   entrance_fee?: number | string | null;
+ };
+ 
+ type ItineraryHotel = {
+   id: string | number;
+   name: string;
++  category?: string | null;
++  location?: string | null;
++  city?: string | null;
++  province?: string | null;
+   price_min?: number | string | null;
++  price_max?: number | string | null;
++};
++
++type RawRecord = Record<string, unknown>;
++
++type ScheduleItemInput = {
++  time?: string | null;
++  type?: string;
++  spot_id?: string | number | null;
++  description?: string;
++};
++
++type ScheduleDayInput = {
++  day?: number;
++  title?: string;
++  items?: ScheduleItemInput[];
+ };
+ 
++type GeminiItineraryOutput = {
++  is_travel_related?: boolean;
++  reply?: string;
++  itinerary?: {
++    title?: string;
++    destination?: string;
++    days?: number;
++    estimated_budget?: unknown;
++    hotel?: { id?: string | number } | null;
++    schedule?: ScheduleDayInput[];
++    budget_breakdown?: RawRecord;
++  } | null;
++};
++
++class AppError extends Error {
++  status: number;
++  safeMessage: string;
++  retryAfterSeconds?: number;
++
++  constructor(
++    status: number,
++    safeMessage: string,
++    debugMessage?: string,
++    retryAfterSeconds?: number,
++  ) {
++    super(debugMessage || safeMessage);
++    this.status = status;
++    this.safeMessage = safeMessage;
++    this.retryAfterSeconds = retryAfterSeconds;
++  }
++}
++
++function jsonResponse(
++  body: Record<string, unknown>,
++  status = 200,
++  extraHeaders: Record<string, string> = {},
++): Response {
++  return new Response(JSON.stringify(body), {
++    status,
++    headers: {
++      ...corsHeaders,
++      "Content-Type": "application/json",
++      ...extraHeaders,
++    },
++  });
++}
++
+ function sleep(ms: number): Promise<void> {
+   return new Promise((resolve) => setTimeout(resolve, ms));
+ }
+ 
+-function extractDestination(
++function checkUserRateLimit(userId: string): {
++  allowed: boolean;
++  retryAfterSeconds?: number;
++} {
++  const now = Date.now();
++  const windowStart = now - USER_RATE_LIMIT_WINDOW_MS;
++  const recent = (userRequestTimestamps.get(userId) ?? []).filter(
++    (ts) => ts > windowStart,
++  );
++
++  if (recent.length >= USER_RATE_LIMIT_MAX) {
++    const oldest = recent[0];
++    const retryAfterSeconds = Math.max(
++      1,
++      Math.ceil((oldest + USER_RATE_LIMIT_WINDOW_MS - now) / 1000),
++    );
++    userRequestTimestamps.set(userId, recent);
++    return { allowed: false, retryAfterSeconds };
++  }
++
++  recent.push(now);
++  userRequestTimestamps.set(userId, recent);
++  return { allowed: true };
++}
++
++function extractRetryAfterSeconds(
++  response: Response,
++  errorText: string,
++): number | undefined {
++  const headerVal = response.headers.get("retry-after");
++  if (headerVal) {
++    const parsedHeader = Number(headerVal);
++    if (Number.isFinite(parsedHeader) && parsedHeader > 0) {
++      return Math.ceil(parsedHeader);
++    }
++  }
++
++  try {
++    const parsed = JSON.parse(errorText);
++    const details = parsed?.error?.details;
++    if (Array.isArray(details)) {
++      for (const detail of details) {
++        if (typeof detail?.retryDelay === "string") {
++          const sec = parseFloat(detail.retryDelay);
++          if (Number.isFinite(sec) && sec > 0) {
++            return Math.ceil(sec);
++          }
++        }
++      }
++    }
++  } catch {
++    // Ignore non-JSON error body and try regex fallback.
++  }
++
++  const match = errorText.match(/retry in\s+(\d+(?:\.\d+)?)\s*s/i);
++  if (match) {
++    const sec = parseFloat(match[1]);
++    if (Number.isFinite(sec) && sec > 0) {
++      return Math.ceil(sec);
++    }
++  }
++
++  return undefined;
++}
++
++function cleanDestination(destination: string): string {
++  return destination.replace(/[^a-zA-Z0-9\s-]/g, " ").replace(/\s+/g, " ")
++    .trim();
++}
++
++function isCountryLevelDestination(value: string): boolean {
++  return /^(?:the\s+)?(?:philippines|ph|pilipinas|nationwide|anywhere(?:\s+in\s+(?:the\s+)?philippines)?)$/i
++    .test(cleanDestination(value));
++}
++
++function normalizeDestinationVariants(destination: string): string[] {
++  const cleaned = cleanDestination(destination);
++  if (!cleaned) return [];
++
++  const variants = new Set<string>([cleaned]);
++  const stripped = cleaned
++    .replace(/\b(?:city|province|municipality|island|region)\b/gi, "")
++    .replace(/\s+/g, " ")
++    .trim();
++
++  if (stripped && stripped.length >= 2) {
++    variants.add(stripped);
++  }
++
++  return Array.from(variants);
++}
++
++function normalizeDestinationForMatch(value: string): string {
++  return cleanDestination(value).toLowerCase()
++    .replace(/^(?:city|province|municipality)\s+of\s+/, "")
++    .replace(/\b(?:city|province|municipality|island|region)\b/g, "")
++    .replace(/\s+/g, " ")
++    .trim();
++}
++
++function matchesDestinationCityOrProvince(
++  record: { city?: string | null; province?: string | null },
++  variants: string[],
++): boolean {
++  const normalizedVariants = variants.map(normalizeDestinationForMatch);
++  return [record.city, record.province].some((field) =>
++    field !== null && field !== undefined &&
++    normalizedVariants.includes(normalizeDestinationForMatch(field))
++  );
++}
++
++function locationSupportsDestination(
++  record: { location?: string | null },
++  variants: string[],
++): boolean {
++  const location = normalizeDestinationForMatch(record.location ?? "");
++  return variants.some((variant) => {
++    const normalizedVariant = normalizeDestinationForMatch(variant);
++    return normalizedVariant.length > 0 &&
++      (` ${location} `).includes(` ${normalizedVariant} `);
++  });
++}
++
++function buildDestinationOrFilter(variants: string[]): string {
++  const clauses: string[] = [];
++  for (const variant of variants) {
++    const safe = variant.replace(/[,%()]/g, "").trim();
++    if (!safe) continue;
++    clauses.push(
++      `city.ilike.${safe}`,
++      `province.ilike.${safe}`,
++    );
++  }
++  return clauses.join(",");
++}
++
++function extractDestinationFromPrompt(prompt: string): string {
++  const cleanedPrompt = prompt.trim();
++
++  // Check explicit preposition patterns first, stopping before common travel/filler words.
++  const prepMatch = cleanedPrompt.match(
++    /\b(?:in|to|around|near|visit|visiting|explore|exploring)\s+(?:the\s+)?([a-zA-Z][a-zA-Z\s-]{1,40}?)(?=\s+(?:with|for|on|from|and|under|within|this|next|trip|itinerary|tour|getaway|vacation|holiday|budget|please|that|where|which|about)\b|[,.!?]|$)/i,
++  );
++
++  if (prepMatch?.[1]) {
++    const candidate = cleanDestination(prepMatch[1]);
++    if (candidate) return candidate;
++  }
++
++  if (/\b(?:the\s+)?philippines\b/i.test(cleanedPrompt)) {
++    return "Philippines";
++  }
++
++  return "";
++}
++
++function resolveDestinationIntent(
+   prompt: string,
+-  currentItinerary: any,
+-): string {
++  currentItinerary: RawRecord | null,
++): { mode: "specific" | "country"; destination: string; fromPrompt: boolean } {
++  const promptDest = extractDestinationFromPrompt(prompt);
++
++  if (promptDest) {
++    if (isCountryLevelDestination(promptDest)) {
++      return { mode: "country", destination: "Philippines", fromPrompt: true };
++    }
++    return { mode: "specific", destination: promptDest, fromPrompt: true };
++  }
++
++  // Follow-up prompts (e.g. "make it cheaper", "change day 2") inherit currentItinerary.destination.
+   if (
+     typeof currentItinerary?.destination === "string" &&
+     currentItinerary.destination.trim()
+   ) {
+-    return currentItinerary.destination.trim();
++    const currentDest = cleanDestination(currentItinerary.destination);
++    if (currentDest && !isCountryLevelDestination(currentDest)) {
++      return { mode: "specific", destination: currentDest, fromPrompt: false };
++    }
+   }
+ 
+-  const match = prompt.match(
+-    /\b(?:in|to|around|near)\s+([a-zA-Z][a-zA-Z\s-]{1,40}?)(?=\s+(?:with|for|on|from|and|under|within)\b|[,.!?]|$)/i,
++  return { mode: "country", destination: "", fromPrompt: false };
++}
++
++type TripPreferences = {
++  days: number | null;
++  budget: number | null;
++  keywords: string[];
++};
++
++function extractTripPreferences(prompt: string): TripPreferences {
++  const daysMatch = prompt.match(/\b(\d{1,2})\s*[-\s]?days?\b/i);
++  const days = daysMatch ? Number(daysMatch[1]) : null;
++
++  let budget: number | null = null;
++  const kBudgetMatch = prompt.match(
++    /(?:Γé▒|php|p|under|budget(?:\s+of)?|within)?\s*(\d+(?:\.\d+)?)\s*k\b/i,
++  );
++  const numBudgetMatch = prompt.match(
++    /(?:Γé▒|php)\s*([\d,]+)|\b([\d,]{4,})\s*(?:pesos?|php)?\b/i,
+   );
++  if (kBudgetMatch) {
++    budget = Math.round(Number(kBudgetMatch[1]) * 1000);
++  } else if (numBudgetMatch) {
++    const raw = (numBudgetMatch[1] || numBudgetMatch[2] || "").replace(
++      /,/g,
++      "",
++    );
++    const parsed = Number(raw);
++    if (Number.isFinite(parsed) && parsed > 0) budget = parsed;
++  }
+ 
+-  return match?.[1]?.trim() ?? "";
+-}
++  const preferenceTerms = new Set([
++    "beach",
++    "beaches",
++    "coast",
++    "coastal",
++    "island",
++    "islands",
++    "ocean",
++    "sea",
++    "mountain",
++    "mountains",
++    "hiking",
++    "trekking",
++    "adventure",
++    "adventurous",
++    "outdoor",
++    "outdoors",
++    "camping",
++    "heritage",
++    "history",
++    "historical",
++    "culture",
++    "cultural",
++    "museum",
++    "architecture",
++    "church",
++    "religious",
++    "nature",
++    "wildlife",
++    "eco",
++    "ecotourism",
++    "forest",
++    "waterfall",
++    "waterfalls",
++    "park",
++    "parks",
++    "food",
++    "culinary",
++    "cuisine",
++    "restaurant",
++    "restaurants",
++    "foodie",
++    "foodies",
++    "diving",
++    "scuba",
++    "snorkeling",
++    "surfing",
++    "kayaking",
++    "relax",
++    "relaxing",
++    "relaxation",
++    "spa",
++    "wellness",
++    "resort",
++    "resorts",
++    "family",
++    "kids",
++    "romantic",
++    "photography",
++    "shopping",
++    "nightlife",
++    "urban",
++    "festival",
++    "festivals",
++    "art",
++    "arts",
++  ]);
++
++  const keywords = Array.from(
++    new Set(
++      prompt
++        .toLowerCase()
++        .replace(/[^a-z\s]/g, " ")
++        .split(/\s+/)
++        .filter((word) => preferenceTerms.has(word)),
++    ),
++  );
+ 
+-function cleanDestination(destination: string): string {
+-  return destination.replace(/[^a-zA-Z0-9\s-]/g, "").trim();
++  return { days, budget, keywords };
+ }
+ 
+-function getGeminiText(data: GeminiInteractionResponse): string {
++function getDestinationKey(
++  spot: { city?: string | null; province?: string | null },
++): string {
++  const city = (spot.city ?? "").trim();
++  const province = (spot.province ?? "").trim();
+   if (
+-    typeof data.output_text === "string" &&
+-    data.output_text.trim()
++    city && province && !city.toLowerCase().includes(province.toLowerCase())
+   ) {
++    return `${city}, ${province}`;
++  }
++  return city || province || "Philippines";
++}
++
++function matchPromptDestinationInRecords(
++  prompt: string,
++  spots: ItinerarySpot[],
++): string | null {
++  const lowerPrompt = ` ${prompt.toLowerCase().replace(/[^a-z0-9\s-]/g, " ")} `;
++  const candidates = new Set<string>();
++
++  for (const spot of spots) {
++    for (const field of [spot.city, spot.province]) {
++      if (!field) continue;
++      for (const variant of normalizeDestinationVariants(field)) {
++        if (variant.length >= 3) candidates.add(variant);
++      }
++    }
++  }
++
++  // Prefer longer/more specific matches first.
++  const sorted = Array.from(candidates).sort((a, b) => b.length - a.length);
++  for (const candidate of sorted) {
++    const token = candidate.toLowerCase();
++    if (lowerPrompt.includes(` ${token} `)) {
++      return candidate;
++    }
++  }
++  return null;
++}
++
++function selectSingleCountryDestination(
++  spots: ItinerarySpot[],
++  hotels: ItineraryHotel[],
++  prefs: TripPreferences,
++  prompt: string,
++): {
++  selectedDestination: string | null;
++  selectedSpots: ItinerarySpot[];
++  selectedHotels: ItineraryHotel[];
++  clarificationReply: string | null;
++} {
++  const multiDestRequested =
++    /\b(multi[-\s]?city|multiple destinations|more than one destination|island hopping across|and\s+(?:cebu|palawan|baguio|boracay|siargao|bohol|davao|iloilo|vigan))\b/i
++      .test(prompt);
++
++  const groups = new Map<string, ItinerarySpot[]>();
++  for (const spot of spots) {
++    const key = getDestinationKey(spot);
++    const list = groups.get(key) ?? [];
++    list.push(spot);
++    groups.set(key, list);
++  }
++
++  if (groups.size === 0) {
++    return {
++      selectedDestination: null,
++      selectedSpots: [],
++      selectedHotels: [],
++      clarificationReply:
++        "There are currently no active tourist spots available in our database. Please check back later.",
++    };
++  }
++
++  // If the user gave no duration, no budget, and no preference keywords for a broad
++  // country-wide prompt, ask a clarification question instead of guessing.
++  const hasEssentialDetails = prefs.days !== null ||
++    prefs.budget !== null ||
++    prefs.keywords.length > 0;
++
++  if (!hasEssentialDetails && !multiDestRequested) {
++    const sampleDests = Array.from(groups.keys()).slice(0, 5).join(", ");
++    return {
++      selectedDestination: null,
++      selectedSpots: [],
++      selectedHotels: [],
++      clarificationReply:
++        `I'd love to help plan your Philippine trip! To recommend the best destination from our database (such as ${sampleDests}), could you share how many days you're traveling, your estimated budget (in PHP), and what kind of experience you prefer (e.g., beach, mountains, heritage, or food)?`,
++    };
++  }
++
++  const perNightBudgetCap = prefs.budget && prefs.days && prefs.days > 0
++    ? (prefs.budget * 0.65) / prefs.days
++    : prefs.budget
++    ? prefs.budget * 0.5
++    : null;
++
++  const scoredGroups = Array.from(groups.entries()).map(([dest, destSpots]) => {
++    let score = 0;
++    let prefMatches = 0;
++
++    if (prefs.keywords.length > 0) {
++      const textBlob = destSpots
++        .map((s) =>
++          `${s.city ?? ""} ${s.province ?? ""} ${s.category ?? ""} ${
++            s.description ?? ""
++          } ${s.name}`
++        )
++        .join(" ")
++        .toLowerCase();
++      for (const kw of prefs.keywords) {
++        if (textBlob.includes(kw)) {
++          score += 4;
++          prefMatches++;
++        }
++      }
++    }
++
++    // Duration fit: reward destinations with enough spots for the requested days.
++    if (prefs.days && prefs.days > 0) {
++      const targetSpots = Math.min(prefs.days * 2, 10);
++      score += Math.min(destSpots.length, targetSpots);
++      if (destSpots.length < Math.min(prefs.days, 3)) {
++        score -= 3;
++      }
++    } else {
++      score += Math.min(destSpots.length, 6);
++    }
++
++    const destinationSpot = destSpots[0];
++    const destinationCity = normalizeDestinationForMatch(
++      destinationSpot?.city ?? "",
++    );
++    const destinationProvince = normalizeDestinationForMatch(
++      destinationSpot?.province ?? "",
++    );
++    const destHotels = hotels.filter((hotel) => {
++      const hotelCity = normalizeDestinationForMatch(hotel.city ?? "");
++      const hotelProvince = normalizeDestinationForMatch(
++        hotel.province ?? "",
++      );
++
++      return (destinationCity !== "" || destinationProvince !== "") &&
++        hotelCity === destinationCity &&
++        hotelProvince === destinationProvince;
++    });
++
++    const minHotelPrice = destHotels
++      .map((h) => getNumericValue(h.price_min))
++      .filter((p): p is number => p !== null && p > 0)
++      .sort((a, b) => a - b)[0] ?? null;
++
++    if (perNightBudgetCap !== null && minHotelPrice !== null) {
++      if (minHotelPrice <= perNightBudgetCap) {
++        score += 4;
++      } else {
++        score -= 4;
++      }
++    }
++
++    const avgFee = destSpots.reduce(
++      (sum, s) => sum + (getNumericValue(s.entrance_fee) ?? 0),
++      0,
++    ) / Math.max(destSpots.length, 1);
++
++    if (prefs.budget !== null && avgFee > prefs.budget * 0.1) {
++      score -= 2;
++    }
++
++    return { dest, destSpots, destHotels, minHotelPrice, prefMatches, score };
++  });
++
++  scoredGroups.sort((a, b) =>
++    b.score - a.score ||
++    b.destSpots.length - a.destSpots.length ||
++    a.dest.localeCompare(b.dest)
++  );
++
++  // Unless the user explicitly asked for multiple destinations, select ONE best-fit destination group.
++  if (multiDestRequested) {
++    const topGroups = scoredGroups.slice(0, 2);
++    const combinedSpots = topGroups.flatMap((g) => g.destSpots.slice(0, 8));
++    const combinedHotels = topGroups.flatMap((g) => g.destHotels.slice(0, 5));
++    return {
++      selectedDestination: topGroups.map((g) => g.dest).join(" & "),
++      selectedSpots: combinedSpots.slice(0, MAX_DESTINATION_SPOTS),
++      selectedHotels: combinedHotels.slice(0, MAX_DESTINATION_HOTELS),
++      clarificationReply: null,
++    };
++  }
++
++  const best = scoredGroups[0];
++  if (!best || best.destSpots.length === 0) {
++    return {
++      selectedDestination: null,
++      selectedSpots: [],
++      selectedHotels: [],
++      clarificationReply:
++        "I couldn't find enough active tourist spots to build a realistic itinerary. Could you specify a preferred city or province?",
++    };
++  }
++
++  // Filter hotels to those that fit the budget if a budget was provided; never force an unaffordable hotel.
++  const suitableHotels = perNightBudgetCap !== null
++    ? best.destHotels.filter((h) => {
++      const price = getNumericValue(h.price_min);
++      return price === null || price <= perNightBudgetCap * 1.25;
++    })
++    : best.destHotels;
++
++  return {
++    selectedDestination: best.dest,
++    selectedSpots: best.destSpots.slice(0, MAX_DESTINATION_SPOTS),
++    selectedHotels: suitableHotels.slice(0, MAX_DESTINATION_HOTELS),
++    clarificationReply: null,
++  };
++}
++
++async function fetchActiveRecordsPaged<T>(
++  supabase: SupabaseClient,
++  table: "tourist_spots" | "hotels",
++  selectCols: string,
++  maxRows: number,
++): Promise<T[]> {
++  const results: T[] = [];
++  let offset = 0;
++
++  while (results.length < maxRows) {
++    const end = Math.min(offset + COUNTRY_PAGE_SIZE - 1, maxRows - 1);
++    const { data, error } = await supabase
++      .from(table)
++      .select(selectCols)
++      .eq("is_active", true)
++      .order("city", { ascending: true })
++      .order("id", { ascending: true })
++      .range(offset, end);
++
++    if (error) {
++      throw new AppError(
++        500,
++        `Unable to load ${table.replace("_", " ")} right now.`,
++        `Failed to fetch ${table}: ${error.message}`,
++      );
++    }
++
++    const page = (data ?? []) as T[];
++    results.push(...page);
++
++    if (page.length < COUNTRY_PAGE_SIZE) {
++      break;
++    }
++    offset += COUNTRY_PAGE_SIZE;
++  }
++
++  return results;
++}
++
++function getGeminiText(data: GeminiInteractionResponse): string {
++  if (typeof data.output_text === "string" && data.output_text.trim()) {
+     return data.output_text.trim();
+   }
+ 
+   const textParts: string[] = [];
+ 
+   for (const step of data.steps ?? []) {
+-    // Accept text from any step type, not just "model_output"
+     for (const part of step.content ?? []) {
+       if (typeof part.text === "string" && part.text.trim()) {
+         textParts.push(part.text);
+@@ -90,37 +702,50 @@ function getGeminiText(data: GeminiInteractionResponse): string {
+   return textParts.join("\n").trim();
+ }
+ 
+-function parseGeminiJSON(text: string): any {
+-  let cleaned = text.trim();
+-
+-  cleaned = cleaned
++function parseGeminiJSON(text: string): GeminiItineraryOutput {
++  const cleaned = text
++    .trim()
+     .replace(/^```json\s*/i, "")
+     .replace(/^```\s*/, "")
+     .replace(/\s*```$/, "")
+     .trim();
+ 
+-  return JSON.parse(cleaned);
++  try {
++    return JSON.parse(cleaned);
++  } catch {
++    // Fallback: extract the outermost JSON object if extra prose surrounded it.
++    const firstBrace = cleaned.indexOf("{");
++    const lastBrace = cleaned.lastIndexOf("}");
++    if (firstBrace !== -1 && lastBrace > firstBrace) {
++      return JSON.parse(cleaned.slice(firstBrace, lastBrace + 1));
++    }
++    throw new Error("Response is not valid JSON.");
++  }
+ }
+ 
+ async function callGeminiWithRetry(
++  requestId: string,
+   payload: Record<string, unknown>,
+   apiKey: string,
+-): Promise<Response> {
++): Promise<{ response: Response; model: string }> {
+   const retryDelays = [1500, 3000];
+-
+-  let lastError = "Gemini request failed.";
++  let lastDebugError = "Gemini request failed.";
++  let lastStatus = 503;
++  let lastRetryAfter: number | undefined;
+ 
+   for (const model of GEMINI_MODELS) {
+-    for (let attempt = 0; attempt < 3; attempt++) {
++    for (let attempt = 0; attempt < MAX_ATTEMPTS_PER_MODEL; attempt++) {
+       console.log(
+-        `Gemini request: model=${model}, attempt=${attempt + 1}`,
++        `[${requestId}] Gemini request: model=${model}, attempt=${
++          attempt + 1
++        }/${MAX_ATTEMPTS_PER_MODEL}`,
+       );
+ 
+       const controller = new AbortController();
+-
+-      const timeoutId = setTimeout(() => {
+-        controller.abort();
+-      }, GEMINI_TIMEOUT_MS);
++      const timeoutId = setTimeout(
++        () => controller.abort(),
++        GEMINI_TIMEOUT_MS,
++      );
+ 
+       let response: Response;
+ 
+@@ -138,67 +763,87 @@ async function callGeminiWithRetry(
+           signal: controller.signal,
+         });
+       } catch (error) {
+-        lastError = error instanceof Error ? error.message : String(error);
++        lastStatus = 503;
++        lastDebugError = error instanceof Error ? error.message : String(error);
+ 
+         console.error(
+-          `Gemini network error using ${model}:`,
+-          lastError,
++          `[${requestId}] Gemini network/timeout error (${model}): ${lastDebugError}`,
+         );
+ 
+-        if (attempt < 2) {
++        if (attempt < MAX_ATTEMPTS_PER_MODEL - 1) {
+           await sleep(retryDelays[attempt]);
+           continue;
+         }
+-
+         break;
+       } finally {
+         clearTimeout(timeoutId);
+       }
+ 
+       if (response.ok) {
+-        console.log(`Gemini request successful using ${model}`);
+-        return response;
++        console.log(
++          `[${requestId}] Gemini request succeeded using model=${model}`,
++        );
++        return { response, model };
+       }
+ 
+       const errorText = await response.text();
+-
+-      lastError = `Gemini ${model} returned ${response.status}: ${errorText}`;
+-
+-      console.error(lastError);
+-
+-      const retryableStatuses = [
+-        408,
+-        429,
+-        500,
+-        502,
+-        503,
+-        504,
+-      ];
+-
+-      if (!retryableStatuses.includes(response.status)) {
+-        throw new Error(lastError);
++      lastStatus = response.status;
++      lastDebugError =
++        `Gemini ${model} returned ${response.status}: ${errorText}`;
++      console.error(`[${requestId}] ${lastDebugError}`);
++
++      // Do NOT retry 429 on the same model; read retry delay and try next fallback model.
++      if (response.status === 429) {
++        const delay = extractRetryAfterSeconds(response, errorText);
++        if (delay) {
++          lastRetryAfter = delay;
++        }
++        break;
+       }
+ 
+-      if (attempt < 2) {
+-        await sleep(retryDelays[attempt]);
++      // Retry transient server and gateway errors with the original backoff.
++      if ([408, 500, 502, 503, 504].includes(response.status)) {
++        if (attempt < MAX_ATTEMPTS_PER_MODEL - 1) {
++          await sleep(retryDelays[attempt]);
++          continue;
++        }
++        break;
+       }
++
++      // Non-retryable error (e.g., 400 Bad Request, 401/403 API key issue, 404).
++      throw new AppError(
++        500,
++        "The AI service configuration or request was rejected.",
++        lastDebugError,
++      );
+     }
+ 
+     console.warn(
+-      `All attempts failed for ${model}. Trying next model.`,
++      `[${requestId}] Falling back from model=${model} to next model if available.`,
++    );
++  }
++
++  if (lastStatus === 429) {
++    throw new AppError(
++      429,
++      "The AI service is currently rate-limited. Please try again shortly.",
++      lastDebugError,
++      lastRetryAfter ?? 30,
+     );
+   }
+ 
+-  throw new Error(lastError);
++  throw new AppError(
++    503,
++    "The AI service is temporarily overloaded. Please try again in a few seconds.",
++    lastDebugError,
++  );
+ }
+ 
+-function getNumericValue(value: any): number | null {
++function getNumericValue(value: unknown): number | null {
+   if (value === null || value === undefined || value === "") {
+     return null;
+   }
+-
+   const parsed = Number(value);
+-
+   return Number.isFinite(parsed) ? parsed : null;
+ }
+ 
+@@ -207,165 +852,290 @@ export default {
+     { auth: "user" },
+     async (req, ctx) => {
+       const requestId = crypto.randomUUID().slice(0, 8);
++      const isDebug = Deno.env.get("DEBUG") === "true";
++
++      // Handle CORS preflight.
++      if (req.method === "OPTIONS") {
++        return new Response("ok", { headers: corsHeaders });
++      }
+ 
+       try {
+         console.log(`[${requestId}] Function started`);
+ 
+         if (req.method !== "POST") {
+-          return Response.json(
+-            { error: "Method not allowed." },
+-            { status: 405 },
++          return jsonResponse(
++            { success: false, error: "Method not allowed." },
++            405,
+           );
+         }
+ 
+-        const body = await req.json();
+-
+-        const prompt = typeof body.prompt === "string"
+-          ? body.prompt.trim()
+-          : "";
+-
+-        const history = Array.isArray(body.history) ? body.history : [];
++        const supabase = ctx.supabase;
+ 
+-        const currentItinerary = body.currentItinerary ?? null;
++        const {
++          data: { user },
++          error: authError,
++        } = await supabase.auth.getUser();
+ 
+-        if (!prompt) {
+-          return Response.json(
+-            { error: "Please enter a travel-related message." },
+-            { status: 400 },
++        if (authError || !user) {
++          return jsonResponse(
++            {
++              success: false,
++              error: "Invalid or expired session. Please sign in.",
++            },
++            401,
+           );
+         }
+ 
+-        console.log(`[${requestId}] Request body validated`);
+-
+-        const apiKey = Deno.env.get("GEMINI_API_KEY");
+-
+-        if (!apiKey) {
+-          throw new Error("GEMINI_API_KEY is not configured.");
++        // Enforce per-user rate limit so one user cannot exhaust free-tier quota.
++        const rateCheck = checkUserRateLimit(user.id);
++        if (!rateCheck.allowed) {
++          return jsonResponse(
++            {
++              success: false,
++              error:
++                "Too many requests. Please wait before sending another message.",
++              retry_after_seconds: rateCheck.retryAfterSeconds,
++            },
++            429,
++            { "Retry-After": String(rateCheck.retryAfterSeconds ?? 60) },
++          );
+         }
+ 
+-        console.log(`[${requestId}] API key found`);
+-
+-        const destination = cleanDestination(
+-          extractDestination(prompt, currentItinerary),
+-        );
+-
+-        console.log(
+-          `[${requestId}] Destination: ${destination || "Not specified"}`,
+-        );
+-
+-        // FETCH TOURIST SPOTS
+-
+-        console.log(`[${requestId}] Fetching tourist spots`);
+-
+-        let spotsQuery = ctx.supabase
+-          .from("tourist_spots")
+-          .select(
+-            "id, name, category, description, location, city, province, entrance_fee, opening_hours, operating_days, closed_days, estimated_visit_minutes",
+-          )
+-          .eq("is_active", true)
+-          .limit(MAX_RECORDS);
+-
+-        if (destination) {
+-          spotsQuery = spotsQuery.or(
+-            `city.ilike.%${destination}%,province.ilike.%${destination}%`,
++        let body: {
++          prompt?: unknown;
++          history?: unknown;
++          currentItinerary?: RawRecord | null;
++        };
++        try {
++          body = await req.json();
++        } catch {
++          return jsonResponse(
++            { success: false, error: "Invalid JSON request body." },
++            400,
+           );
+         }
+ 
+-        const { data: spots, error: spotsError } = await spotsQuery;
++        const prompt = typeof body?.prompt === "string"
++          ? body.prompt.trim()
++          : "";
++        const history = Array.isArray(body?.history)
++          ? (body.history as RawRecord[])
++          : [];
++        const currentItinerary =
++          body?.currentItinerary && typeof body.currentItinerary === "object"
++            ? (body.currentItinerary as RawRecord)
++            : null;
+ 
+-        if (spotsError) {
+-          console.error(
+-            `[${requestId}] Tourist spots query error:`,
+-            spotsError,
++        if (!prompt) {
++          return jsonResponse(
++            { success: false, error: "Please enter a travel-related message." },
++            400,
+           );
++        }
+ 
+-          throw new Error(
+-            `Failed to fetch tourist spots: ${spotsError.message}`,
++        const apiKey = Deno.env.get("GEMINI_API_KEY");
++        if (!apiKey) {
++          throw new AppError(
++            500,
++            "AI service is not configured.",
++            "GEMINI_API_KEY is not configured.",
+           );
+         }
+ 
+-        const availableSpots = spots ?? [];
++        const intent = resolveDestinationIntent(prompt, currentItinerary);
++        const prefs = extractTripPreferences(prompt);
++        let destination = intent.destination;
++        let enforcedDestination: string | null = intent.mode === "specific"
++          ? intent.destination
++          : null;
++        let destinationSummary = "";
+ 
+         console.log(
+-          `[${requestId}] Fetched spots: ${availableSpots.length}`,
++          `[${requestId}] User=${user.id}, Mode=${intent.mode}, Destination=${
++            destination || "Not specified"
++          }`,
+         );
+ 
+-        // FETCH HOTELS
++        const spotSelect =
++          "id, name, category, description, location, city, province, entrance_fee, opening_hours, operating_days, closed_days, estimated_visit_minutes";
++        const hotelSelect =
++          "id, name, category, location, city, province, star_rating, guest_rating, price_min, price_max, amenities, nearest_spot, distance_km, check_in_time, check_out_time, nearest_spot_id";
+ 
+-        console.log(`[${requestId}] Fetching hotels`);
++        let availableSpots: ItinerarySpot[] = [];
++        let availableHotels: ItineraryHotel[] = [];
++        let isCountryScope = intent.mode === "country";
+ 
+-        let hotelsQuery = ctx.supabase
+-          .from("hotels")
+-          .select(
+-            "id, name, category, location, city, province, star_rating, guest_rating, price_min, price_max, amenities, nearest_spot, distance_km, check_in_time, check_out_time, nearest_spot_id",
+-          )
+-          .eq("is_active", true)
+-          .limit(MAX_RECORDS);
++        if (intent.mode === "specific") {
++          const variants = normalizeDestinationVariants(intent.destination);
++          const locationFilter = buildDestinationOrFilter(variants);
+ 
+-        if (destination) {
+-          hotelsQuery = hotelsQuery.or(
+-            `city.ilike.%${destination}%,province.ilike.%${destination}%`,
+-          );
+-        }
++          let spotsQuery = supabase
++            .from("tourist_spots")
++            .select(spotSelect)
++            .eq("is_active", true)
++            .order("id", { ascending: true })
++            .limit(MAX_DESTINATION_SPOTS);
+ 
+-        const { data: hotels, error: hotelsError } = await hotelsQuery;
++          if (locationFilter) {
++            spotsQuery = spotsQuery.or(locationFilter);
++          }
+ 
+-        if (hotelsError) {
+-          console.error(
+-            `[${requestId}] Hotels query error:`,
+-            hotelsError,
+-          );
++          const { data: spots, error: spotsError } = await spotsQuery;
++          if (spotsError) {
++            throw new AppError(
++              500,
++              "Unable to load tourist spots right now.",
++              `Failed to fetch tourist spots: ${spotsError.message}`,
++            );
++          }
+ 
+-          throw new Error(
+-            `Failed to fetch hotels: ${hotelsError.message}`,
++          availableSpots = ((spots ?? []) as ItinerarySpot[]).filter((spot) =>
++            matchesDestinationCityOrProvince(spot, variants)
+           );
+-        }
+ 
+-        const availableHotels = hotels ?? [];
++          // Use spot name only as supporting ranking evidence among location-matched spots.
++          if (availableSpots.length > 1) {
++            const lowerVariants = variants.map((v) => v.toLowerCase());
++            availableSpots.sort((a, b) => {
++              const scoreSpot = (s: ItinerarySpot) => {
++                let score = 0;
++                const name = (s.name ?? "").toLowerCase();
++                if (matchesDestinationCityOrProvince(s, variants)) score += 4;
++                for (const v of lowerVariants) {
++                  if (name.includes(v)) score += 1;
++                }
++                if (locationSupportsDestination(s, variants)) score += 1;
++                return score;
++              };
++              return scoreSpot(b) - scoreSpot(a);
++            });
++          }
+ 
+-        console.log(
+-          `[${requestId}] Fetched hotels: ${availableHotels.length}`,
+-        );
++          let hotelsQuery = supabase
++            .from("hotels")
++            .select(hotelSelect)
++            .eq("is_active", true)
++            .order("id", { ascending: true })
++            .limit(MAX_DESTINATION_HOTELS);
+ 
+-        // NO MATCHING DESTINATION
++          if (locationFilter) {
++            hotelsQuery = hotelsQuery.or(locationFilter);
++          }
++
++          const { data: hotels, error: hotelsError } = await hotelsQuery;
++          if (hotelsError) {
++            throw new AppError(
++              500,
++              "Unable to load hotels right now.",
++              `Failed to fetch hotels: ${hotelsError.message}`,
++            );
++          }
+ 
+-        if (destination && availableSpots.length === 0) {
+-          return Response.json({
++          availableHotels = ((hotels ?? []) as ItineraryHotel[]).filter((
++            hotel,
++          ) => matchesDestinationCityOrProvince(hotel, variants));
++        } else {
++          // Country-level or general request: paginated deterministic retrieval across active records.
++          const [activeSpots, activeHotels] = await Promise.all([
++            fetchActiveRecordsPaged<ItinerarySpot>(
++              supabase,
++              "tourist_spots",
++              spotSelect,
++              MAX_COUNTRY_FETCH_SPOTS,
++            ),
++            fetchActiveRecordsPaged<ItineraryHotel>(
++              supabase,
++              "hotels",
++              hotelSelect,
++              MAX_COUNTRY_FETCH_HOTELS,
++            ),
++          ]);
++
++          // If the prompt omitted a preposition (e.g. "2 days Baguio mountain getaway"),
++          // check whether a known DB city/province appears directly in the prompt.
++          const inferredDest = !intent.destination
++            ? matchPromptDestinationInRecords(prompt, activeSpots)
++            : null;
++
++          if (inferredDest) {
++            isCountryScope = false;
++            destination = inferredDest;
++            enforcedDestination = inferredDest;
++            const inferredVariants = normalizeDestinationVariants(inferredDest);
++
++            availableSpots = activeSpots
++              .filter((spot) =>
++                matchesDestinationCityOrProvince(spot, inferredVariants)
++              )
++              .sort((a, b) =>
++                Number(locationSupportsDestination(b, inferredVariants)) -
++                Number(locationSupportsDestination(a, inferredVariants))
++              )
++              .slice(0, MAX_DESTINATION_SPOTS);
++            availableHotels = activeHotels
++              .filter((hotel) =>
++                matchesDestinationCityOrProvince(hotel, inferredVariants)
++              )
++              .slice(0, MAX_DESTINATION_HOTELS);
++          } else {
++            const selection = selectSingleCountryDestination(
++              activeSpots,
++              activeHotels,
++              prefs,
++              prompt,
++            );
++
++            if (selection.clarificationReply) {
++              return jsonResponse({
++                success: true,
++                is_travel_related: true,
++                reply: selection.clarificationReply,
++                itinerary: null,
++              });
++            }
++
++            availableSpots = selection.selectedSpots;
++            availableHotels = selection.selectedHotels;
++            destination = selection.selectedDestination || "Philippines";
++            enforcedDestination = selection.selectedDestination;
++            destinationSummary =
++              `Selected single destination from database based on user duration/budget/preferences: ${destination}`;
++          }
++        }
++
++        if (availableSpots.length === 0) {
++          return jsonResponse({
+             success: true,
+             is_travel_related: true,
+-            reply:
+-              `I couldn't find any active tourist spots in ${destination} in our database. Please try another destination available in our records.`,
++            reply: isCountryScope
++              ? "There are currently no active tourist spots available in our database. Please check back later."
++              : `I couldn't find any active tourist spots in ${destination} in our database. Please try another destination available in our records.`,
+             itinerary: null,
+           });
+         }
+ 
+         // PREPARE CONVERSATION HISTORY
+-
+         const recentHistory = history
+           .slice(-MAX_HISTORY_MESSAGES)
+-          .map((message: any) => ({
++          .map((message: RawRecord) => ({
+             role: message.role === "assistant" ? "assistant" : "user",
+-            content: String(
+-              message.content ?? message.text ?? "",
+-            ).slice(0, MAX_HISTORY_CHARS),
++            content: String(message.content ?? message.text ?? "").slice(
++              0,
++              MAX_HISTORY_CHARS,
++            ),
+           }));
+ 
+         const historyContext = recentHistory
+           .map(
+-            (message: any) =>
++            (message: { role: string; content: string }) =>
+               `${message.role.toUpperCase()}: ${message.content}`,
+           )
+           .join("\n");
+ 
+         let itineraryContext = "";
+-
+         if (currentItinerary) {
+           itineraryContext = JSON.stringify(currentItinerary);
+-
+-          if (
+-            itineraryContext.length >
+-              MAX_ITINERARY_CONTEXT_CHARS
+-          ) {
++          if (itineraryContext.length > MAX_ITINERARY_CONTEXT_CHARS) {
+             itineraryContext = itineraryContext.slice(
+               0,
+               MAX_ITINERARY_CONTEXT_CHARS,
+@@ -373,8 +1143,7 @@ export default {
+           }
+         }
+ 
+-        // SYSTEM INSTRUCTION
+-
++        // SYSTEM INSTRUCTION (single call handles both travel-relevance check and itinerary generation)
+         const systemInstruction = `
+ You are a Philippine Travel Itinerary Assistant.
+ 
+@@ -474,7 +1243,7 @@ When an itinerary is requested, use this structure:
+             "type": "attraction",
+             "spot_id": 1,
+             "name": "Exact tourist spot name",
+-            "description": "Maximum 12 words",
++            "description": "Short description",
+             "estimated_cost": 100
+           }
+         ]
+@@ -491,16 +1260,15 @@ When an itinerary is requested, use this structure:
+ }
+ 
+ IMPORTANT:
+-- The hotel object may be null if no suitable hotel exists.
+-- The itinerary may be null when no itinerary is requested.
++- The hotel object may be null if no suitable hotel exists in the database or fits the budget; never force a hotel recommendation.
++- The itinerary may be null when no itinerary is requested or when essential details (such as duration, budget, or travel preferences for an open-ended request) are missingΓÇöask a concise clarification question instead of making arbitrary assumptions.
++- For country-level recommendations, select destinations based on the user's budget, trip duration, and preferences from the supplied database records; do not imply these represent every destination in the Philippines.
+ - All IDs must come from the supplied database records.
+ - Use null for unknown database prices.
+ - estimated_budget and budget_breakdown are estimates, not confirmed expenses.
+ - Do not output any property outside the required structure.
+ `;
+ 
+-        // PREPARE GEMINI CONTEXT
+-
+         const conversationContext = `
+ CONVERSATION HISTORY:
+ ${historyContext || "No previous conversation."}
+@@ -508,6 +1276,11 @@ ${historyContext || "No previous conversation."}
+ CURRENT ITINERARY:
+ ${itineraryContext || "No existing itinerary."}
+ 
++${
++          destinationSummary
++            ? `AVAILABLE DESTINATIONS SUMMARY (sample of active portal records):\n${destinationSummary}\n`
++            : ""
++        }
+ AVAILABLE TOURIST SPOTS FROM DATABASE:
+ ${JSON.stringify(availableSpots)}
+ 
+@@ -520,14 +1293,6 @@ ${prompt}
+ Generate your response following the system instructions.
+ `;
+ 
+-        console.log(
+-          `[${requestId}] Gemini context prepared. Characters: ${conversationContext.length}`,
+-        );
+-
+-        // CALL GEMINI WITH RETRY AND FALLBACK
+-
+-        console.log(`[${requestId}] Sending request to Gemini`);
+-
+         const geminiPayload = {
+           input: conversationContext,
+           system_instruction: systemInstruction,
+@@ -541,46 +1306,38 @@ Generate your response following the system instructions.
+           },
+         };
+ 
+-        const geminiResponse = await callGeminiWithRetry(
+-          geminiPayload,
+-          apiKey,
+-        );
++        const { response: geminiResponse, model: answeredModel } =
++          await callGeminiWithRetry(requestId, geminiPayload, apiKey);
+ 
+         console.log(
+-          `[${requestId}] Gemini response received. Status: ${geminiResponse.status}`,
++          `[${requestId}] Gemini response received from model=${answeredModel}, status=${geminiResponse.status}`,
+         );
+ 
+-        const aiData = await geminiResponse.json() as GeminiInteractionResponse;
+-
++        const aiData =
++          (await geminiResponse.json()) as GeminiInteractionResponse;
+         const generatedText = getGeminiText(aiData);
+ 
+-        console.log(
+-          `[${requestId}] Gemini text received. Characters: ${generatedText.length}`,
+-        );
+-
+         if (!generatedText) {
+-          throw new Error("Gemini returned an empty response.");
++          throw new AppError(
++            500,
++            "The AI returned an empty response. Please try again.",
++            "Gemini returned empty output_text/steps.",
++          );
+         }
+ 
+-        // PARSE GEMINI JSON
+-
+-        let result: any;
+-
++        let result: GeminiItineraryOutput;
+         try {
+           result = parseGeminiJSON(generatedText);
+         } catch (error) {
++          console.error(`[${requestId}] Gemini JSON parse error:`, error);
+           console.error(
+-            `[${requestId}] Gemini JSON parsing failed:`,
+-            error,
+-          );
+-
+-          console.error(
+-            `[${requestId}] Gemini raw response:`,
+-            generatedText,
++            `[${requestId}] Raw text:`,
++            generatedText.slice(0, 500),
+           );
+-
+-          throw new Error(
+-            "Gemini returned an invalid JSON response.",
++          throw new AppError(
++            500,
++            "The AI returned an unreadable itinerary format. Please try again.",
++            error instanceof Error ? error.message : String(error),
+           );
+         }
+ 
+@@ -590,15 +1347,15 @@ Generate your response following the system instructions.
+           typeof result.is_travel_related !== "boolean" ||
+           typeof result.reply !== "string"
+         ) {
+-          throw new Error(
+-            "Gemini response does not follow the required structure.",
++          throw new AppError(
++            500,
++            "The AI response was missing required fields. Please try again.",
++            "Gemini JSON missing is_travel_related or reply.",
+           );
+         }
+ 
+-        // HANDLE UNRELATED QUESTIONS
+-
+         if (!result.is_travel_related) {
+-          return Response.json({
++          return jsonResponse({
+             success: true,
+             is_travel_related: false,
+             reply: result.reply,
+@@ -606,10 +1363,8 @@ Generate your response following the system instructions.
+           });
+         }
+ 
+-        // HANDLE ORDINARY TRAVEL QUESTIONS
+-
+         if (!result.itinerary) {
+-          return Response.json({
++          return jsonResponse({
+             success: true,
+             is_travel_related: true,
+             reply: result.reply,
+@@ -617,8 +1372,7 @@ Generate your response following the system instructions.
+           });
+         }
+ 
+-        // VALIDATE ITINERARY
+-
++        // VALIDATE ITINERARY AGAINST SUPABASE DATA
+         const itinerary = result.itinerary;
+ 
+         const validHotel = availableHotels.find(
+@@ -630,39 +1384,37 @@ Generate your response following the system instructions.
+           ? {
+             id: validHotel.id,
+             name: validHotel.name,
+-            estimated_price_per_night: getNumericValue(
+-              validHotel.price_min,
+-            ),
++            estimated_price_per_night: getNumericValue(validHotel.price_min),
+           }
+           : null;
+ 
+         const validSpotIds = new Set(
+-          availableSpots.map(
+-            (spot: ItinerarySpot) => String(spot.id),
+-          ),
++          availableSpots.map((spot: ItinerarySpot) => String(spot.id)),
+         );
+ 
+         const validatedSchedule = Array.isArray(itinerary.schedule)
+-          ? itinerary.schedule.map((day: any) => ({
++          ? itinerary.schedule.map((day: ScheduleDayInput) => ({
+             day: day.day,
+             title: day.title,
+             items: Array.isArray(day.items)
+               ? day.items
+-                .filter((item: any) =>
+-                  item.spot_id !== null &&
+-                  item.spot_id !== undefined &&
+-                  validSpotIds.has(String(item.spot_id))
++                .filter(
++                  (item: ScheduleItemInput) =>
++                    item.spot_id !== null &&
++                    item.spot_id !== undefined &&
++                    validSpotIds.has(String(item.spot_id)),
+                 )
+-                .map((item: any) => {
++                .map((item: ScheduleItemInput) => {
+                   const databaseSpot = availableSpots.find(
+                     (spot: ItinerarySpot) =>
+                       String(spot.id) === String(item.spot_id),
+                   );
+ 
+-                  // TypeScript null check
+                   if (!databaseSpot) {
+-                    throw new Error(
+-                      `Tourist spot ID ${item.spot_id} was not found in the database.`,
++                    throw new AppError(
++                      500,
++                      "Failed to validate itinerary spots.",
++                      `Tourist spot ID ${item.spot_id} was not found in database results.`,
+                     );
+                   }
+ 
+@@ -672,9 +1424,7 @@ Generate your response following the system instructions.
+                     spot_id: databaseSpot.id,
+                     name: databaseSpot.name,
+                     description: item.description ?? "",
+-                    estimated_cost: getNumericValue(
+-                      databaseSpot.entrance_fee,
+-                    ),
++                    estimated_cost: getNumericValue(databaseSpot.entrance_fee),
+                   };
+                 })
+               : [],
+@@ -683,11 +1433,10 @@ Generate your response following the system instructions.
+ 
+         const validatedItinerary = {
+           title: itinerary.title ?? "Philippine Travel Itinerary",
+-          destination: itinerary.destination ?? destination,
++          destination: enforcedDestination || itinerary.destination ||
++            destination,
+           days: itinerary.days ?? validatedSchedule.length,
+-          estimated_budget: getNumericValue(
+-            itinerary.estimated_budget,
+-          ),
++          estimated_budget: getNumericValue(itinerary.estimated_budget),
+           budget_currency: "PHP",
+           hotel: validatedHotel,
+           schedule: validatedSchedule,
+@@ -698,36 +1447,49 @@ Generate your response following the system instructions.
+         };
+ 
+         console.log(
+-          `[${requestId}] Itinerary validated successfully`,
++          `[${requestId}] Itinerary validated successfully using model=${answeredModel}`,
+         );
+ 
+-        return Response.json({
++        return jsonResponse({
+           success: true,
+           is_travel_related: true,
+           reply: result.reply,
+           itinerary: validatedItinerary,
+         });
+       } catch (error) {
+-        console.error(
+-          `[${requestId}] Function error:`,
+-          error,
+-        );
++        if (error instanceof AppError) {
++          console.error(
++            `[${requestId}] AppError (${error.status}): ${error.message}`,
++          );
++          const payload: Record<string, unknown> = {
++            success: false,
++            error: error.safeMessage,
++          };
++          if (error.retryAfterSeconds !== undefined) {
++            payload.retry_after_seconds = error.retryAfterSeconds;
++          }
++          if (isDebug) {
++            payload.debug = error.message;
++          }
++          const extraHeaders: Record<string, string> = error.retryAfterSeconds
++            ? { "Retry-After": String(error.retryAfterSeconds) }
++            : {};
++          return jsonResponse(payload, error.status, extraHeaders);
++        }
+ 
+         const errorMessage = error instanceof Error
+           ? error.message
+           : String(error);
++        console.error(`[${requestId}] Unexpected error: ${errorMessage}`);
+ 
+-        console.error(
+-          `[${requestId}] Error details: ${errorMessage}`,
+-        );
+-
+-        return Response.json(
+-          {
+-            error: "The AI service could not process your request.",
+-            debug: errorMessage,
+-          },
+-          { status: 502 },
+-        );
++        const payload: Record<string, unknown> = {
++          success: false,
++          error: "An unexpected error occurred. Please try again.",
++        };
++        if (isDebug) {
++          payload.debug = errorMessage;
++        }
++        return jsonResponse(payload, 500);
+       }
+     },
+   ),

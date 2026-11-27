@@ -57,92 +57,48 @@
                     >
                   </div>
                 </div>
-                <button
-                  type="button"
-                  class="chat-reset-btn"
-                  onclick="resetChatConversation()"
-                >
-                  Clear Chat
-                </button>
+                <div class="chat-header-actions">
+                  <button
+                    type="button"
+                    class="chat-reset-btn"
+                    id="toggleHistoryBtn"
+                    onclick="toggleChatHistoryPanel()"
+                    title="View saved conversations"
+                  >
+                    <i
+                      data-lucide="history"
+                      style="width: 14px; height: 14px"
+                    ></i>
+                    <span>History</span>
+                  </button>
+                  <button
+                    type="button"
+                    class="chat-reset-btn"
+                    id="newChatBtn"
+                    onclick="startNewChat()"
+                    title="Start a new conversation"
+                  >
+                    <i data-lucide="plus" style="width: 14px; height: 14px"></i>
+                    <span>New Chat</span>
+                  </button>
+                </div>
+              </div>
+
+              <!-- Collapsible Saved Conversations Panel -->
+              <div class="chat-history-panel hidden" id="chatHistoryPanel">
+                <div class="chat-history-panel-head">
+                  <strong>Saved Conversations</strong>
+                  <span
+                    id="chatHistoryStatus"
+                    class="chat-history-status"
+                  ></span>
+                </div>
+                <div class="chat-history-list" id="chatHistoryList"></div>
               </div>
 
               <div class="chat-messages" id="chatMessagesFeed"></div>
 
-              <div class="chat-quick-prompts">
-                <button
-                  type="button"
-                  class="prompt-pill"
-                  onclick="
-                    sendQuickPrompt(
-                      'Plan 3 days in Boracay with beach activities',
-                    )
-                  "
-                >
-                  🏖️ 3 Days in Boracay
-                </button>
-                <button
-                  type="button"
-                  class="prompt-pill"
-                  onclick="
-                    sendQuickPrompt('Create 2 days Baguio mountain getaway')
-                  "
-                >
-                  🏔️ 2 Days in Baguio
-                </button>
-                <button
-                  type="button"
-                  class="prompt-pill"
-                  onclick="
-                    sendQuickPrompt(
-                      '4 days luxury island hopping in El Nido Palawan',
-                    )
-                  "
-                >
-                  🌊 4 Days in El Nido
-                </button>
-                <button
-                  type="button"
-                  class="prompt-pill"
-                  onclick="
-                    sendQuickPrompt(
-                      '1 day historical walking tour in Manila Intramuros',
-                    )
-                  "
-                >
-                  🏰 1 Day in Intramuros
-                </button>
-                <button
-                  type="button"
-                  class="prompt-pill"
-                  onclick="
-                    sendQuickPrompt(
-                      'Weekend relaxing trip in Tagaytay Volcano Ridge',
-                    )
-                  "
-                >
-                  🌋 Weekend in Tagaytay
-                </button>
-                <button
-                  type="button"
-                  class="prompt-pill"
-                  onclick="
-                    sendQuickPrompt('2 days heritage cobblestone walk in Vigan')
-                  "
-                >
-                  🏛️ 2 Days in Vigan
-                </button>
-                <button
-                  type="button"
-                  class="prompt-pill"
-                  onclick="
-                    sendQuickPrompt(
-                      '3 days surfing and beach in Siargao Cloud 9',
-                    )
-                  "
-                >
-                  🏄 3 Days in Siargao
-                </button>
-              </div>
+              <div class="chat-quick-prompts"></div>
 
               <form class="chat-input-bar" onsubmit="handleChatSubmit(event)">
                 <input

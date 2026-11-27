@@ -1,5 +1,6 @@
 import "@supabase/functions-js/edge-runtime.d.ts";
 import { withSupabase } from "@supabase/server";
+import type { SupabaseClient } from "@supabase/supabase-js";
 
 const GEMINI_API_URL =
   "https://generativelanguage.googleapis.com/v1beta/interactions";
@@ -9,11 +10,28 @@ const GEMINI_MODELS = [
   "gemini-3.5-flash",
 ];
 
-const MAX_RECORDS = 8;
+const MAX_DESTINATION_SPOTS = 20;
+const MAX_DESTINATION_HOTELS = 15;
+const COUNTRY_PAGE_SIZE = 50;
+const MAX_COUNTRY_FETCH_SPOTS = 200;
+const MAX_COUNTRY_FETCH_HOTELS = 150;
 const GEMINI_TIMEOUT_MS = 55000;
+const MAX_ATTEMPTS_PER_MODEL = 3;
 const MAX_HISTORY_MESSAGES = 6;
 const MAX_HISTORY_CHARS = 1200;
 const MAX_ITINERARY_CONTEXT_CHARS = 10000;
+
+// This per-user limit is isolate-local and is not a guaranteed global rate limit.
+const USER_RATE_LIMIT_MAX = Number(Deno.env.get("USER_RPM_LIMIT") || "5");
+const USER_RATE_LIMIT_WINDOW_MS = 60_000;
+const userRequestTimestamps = new Map<string, number[]>();
+
+const corsHeaders: Record<string, string> = {
+  "Access-Control-Allow-Origin": "*",
+  "Access-Control-Allow-Headers":
+    "authorization, x-client-info, apikey, content-type",
+  "Access-Control-Allow-Methods": "POST, OPTIONS",
+};
 
 type GeminiInteractionPart = {
   type?: string;
@@ -33,53 +51,1086 @@ type GeminiInteractionResponse = {
 type ItinerarySpot = {
   id: string | number;
   name: string;
+  category?: string | null;
+  description?: string | null;
+  location?: string | null;
+  city?: string | null;
+  province?: string | null;
   entrance_fee?: number | string | null;
 };
 
 type ItineraryHotel = {
   id: string | number;
   name: string;
+  category?: string | null;
+  location?: string | null;
+  city?: string | null;
+  province?: string | null;
   price_min?: number | string | null;
+  price_max?: number | string | null;
 };
+
+type RawRecord = Record<string, unknown>;
+
+type ScheduleItemInput = {
+  time?: string | null;
+  type?: string;
+  spot_id?: string | number | null;
+  description?: string;
+};
+
+type ScheduleDayInput = {
+  day?: number;
+  title?: string;
+  items?: ScheduleItemInput[];
+};
+
+type GeminiItineraryOutput = {
+  is_travel_related?: boolean;
+  reply?: string;
+  itinerary?: {
+    title?: string;
+    destination?: string;
+    days?: number;
+    estimated_budget?: unknown;
+    hotel?: { id?: string | number } | null;
+    schedule?: ScheduleDayInput[];
+    budget_breakdown?: RawRecord;
+  } | null;
+};
+
+class AppError extends Error {
+  status: number;
+  safeMessage: string;
+  retryAfterSeconds?: number;
+
+  constructor(
+    status: number,
+    safeMessage: string,
+    debugMessage?: string,
+    retryAfterSeconds?: number,
+  ) {
+    super(debugMessage || safeMessage);
+    this.status = status;
+    this.safeMessage = safeMessage;
+    this.retryAfterSeconds = retryAfterSeconds;
+  }
+}
+
+function jsonResponse(
+  body: Record<string, unknown>,
+  status = 200,
+  extraHeaders: Record<string, string> = {},
+): Response {
+  return new Response(JSON.stringify(body), {
+    status,
+    headers: {
+      ...corsHeaders,
+      "Content-Type": "application/json",
+      ...extraHeaders,
+    },
+  });
+}
 
 function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
-function extractDestination(
-  prompt: string,
-  currentItinerary: any,
-): string {
-  if (
-    typeof currentItinerary?.destination === "string" &&
-    currentItinerary.destination.trim()
-  ) {
-    return currentItinerary.destination.trim();
-  }
-
-  const match = prompt.match(
-    /\b(?:in|to|around|near)\s+([a-zA-Z][a-zA-Z\s-]{1,40}?)(?=\s+(?:with|for|on|from|and|under|within)\b|[,.!?]|$)/i,
+function checkUserRateLimit(userId: string): {
+  allowed: boolean;
+  retryAfterSeconds?: number;
+} {
+  const now = Date.now();
+  const windowStart = now - USER_RATE_LIMIT_WINDOW_MS;
+  const recent = (userRequestTimestamps.get(userId) ?? []).filter(
+    (ts) => ts > windowStart,
   );
 
-  return match?.[1]?.trim() ?? "";
+  if (recent.length >= USER_RATE_LIMIT_MAX) {
+    const oldest = recent[0];
+    const retryAfterSeconds = Math.max(
+      1,
+      Math.ceil((oldest + USER_RATE_LIMIT_WINDOW_MS - now) / 1000),
+    );
+    userRequestTimestamps.set(userId, recent);
+    return { allowed: false, retryAfterSeconds };
+  }
+
+  recent.push(now);
+  userRequestTimestamps.set(userId, recent);
+  return { allowed: true };
+}
+
+function extractRetryAfterSeconds(
+  response: Response,
+  errorText: string,
+): number | undefined {
+  const headerVal = response.headers.get("retry-after");
+  if (headerVal) {
+    const parsedHeader = Number(headerVal);
+    if (Number.isFinite(parsedHeader) && parsedHeader > 0) {
+      return Math.ceil(parsedHeader);
+    }
+  }
+
+  try {
+    const parsed = JSON.parse(errorText);
+    const details = parsed?.error?.details;
+    if (Array.isArray(details)) {
+      for (const detail of details) {
+        if (typeof detail?.retryDelay === "string") {
+          const sec = parseFloat(detail.retryDelay);
+          if (Number.isFinite(sec) && sec > 0) {
+            return Math.ceil(sec);
+          }
+        }
+      }
+    }
+  } catch {
+    // Ignore non-JSON error body and try regex fallback.
+  }
+
+  const match = errorText.match(/retry in\s+(\d+(?:\.\d+)?)\s*s/i);
+  if (match) {
+    const sec = parseFloat(match[1]);
+    if (Number.isFinite(sec) && sec > 0) {
+      return Math.ceil(sec);
+    }
+  }
+
+  return undefined;
 }
 
 function cleanDestination(destination: string): string {
-  return destination.replace(/[^a-zA-Z0-9\s-]/g, "").trim();
+  return destination.replace(/[^a-zA-Z0-9\s-]/g, " ").replace(/\s+/g, " ")
+    .trim();
+}
+
+function isCountryLevelDestination(value: string): boolean {
+  return /^(?:the\s+)?(?:philippines|ph|pilipinas|nationwide|anywhere(?:\s+in\s+(?:the\s+)?philippines)?)$/i
+    .test(cleanDestination(value));
+}
+
+function normalizeDestinationVariants(destination: string): string[] {
+  const cleaned = cleanDestination(destination);
+  if (!cleaned) return [];
+
+  const variants = new Set<string>([cleaned]);
+  const stripped = cleaned
+    .replace(/\b(?:city|province|municipality|island|region)\b/gi, "")
+    .replace(/\s+/g, " ")
+    .trim();
+
+  if (stripped && stripped.length >= 2) {
+    variants.add(stripped);
+  }
+
+  return Array.from(variants);
+}
+
+function normalizeDestinationForMatch(value: string): string {
+  return cleanDestination(value).toLowerCase()
+    .replace(/^(?:city|province|municipality)\s+of\s+/, "")
+    .replace(/\b(?:city|province|municipality|island|region)\b/g, "")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+function hotelMatchesDestination(
+  hotel: ItineraryHotel,
+  destination: { city?: string | null; province?: string | null },
+): boolean {
+  const destinationCity = normalizeDestinationForMatch(
+    destination.city ?? "",
+  );
+  const destinationProvince = normalizeDestinationForMatch(
+    destination.province ?? "",
+  );
+  const hotelCity = normalizeDestinationForMatch(hotel.city ?? "");
+  const hotelProvince = normalizeDestinationForMatch(hotel.province ?? "");
+
+  if (destinationCity && destinationProvince) {
+    return hotelCity === destinationCity &&
+      hotelProvince === destinationProvince;
+  }
+  if (destinationCity) return hotelCity === destinationCity;
+  if (destinationProvince) return hotelProvince === destinationProvince;
+  return false;
+}
+
+function hotelMatchesAnyDestination(
+  hotel: ItineraryHotel,
+  destinations: ItinerarySpot[],
+): boolean {
+  return destinations.some((destination) =>
+    hotelMatchesDestination(hotel, destination)
+  );
+}
+
+function matchesDestinationCityOrProvince(
+  record: { city?: string | null; province?: string | null },
+  variants: string[],
+): boolean {
+  const normalizedVariants = variants.map(normalizeDestinationForMatch);
+  return [record.city, record.province].some((field) =>
+    field !== null && field !== undefined &&
+    normalizedVariants.includes(normalizeDestinationForMatch(field))
+  );
+}
+
+function locationSupportsDestination(
+  record: { location?: string | null },
+  variants: string[],
+): boolean {
+  const location = normalizeDestinationForMatch(record.location ?? "");
+  return variants.some((variant) => {
+    const normalizedVariant = normalizeDestinationForMatch(variant);
+    return normalizedVariant.length > 0 &&
+      (` ${location} `).includes(` ${normalizedVariant} `);
+  });
+}
+
+function buildDestinationOrFilter(
+  variants: string[],
+  destination?: string,
+): string {
+  const destinationParts = destination?.split(",").map(cleanDestination)
+    .filter(Boolean) ?? [];
+  if (destinationParts.length === 2) {
+    const [city, province] = destinationParts.map((part) =>
+      part.replace(/[,%()]/g, "").trim()
+    );
+    if (city && province) {
+      return `and(city.ilike.${city},province.ilike.${province})`;
+    }
+  }
+
+  const clauses: string[] = [];
+  for (const variant of variants) {
+    const safe = variant.replace(/[,%()]/g, "").trim();
+    if (!safe) continue;
+    clauses.push(
+      `city.ilike.${safe}`,
+      `province.ilike.${safe}`,
+    );
+  }
+  return clauses.join(",");
+}
+
+function buildHotelDestinationOrFilter(
+  destinations: ItinerarySpot[],
+): string {
+  const clauses = new Set<string>();
+  for (const destination of destinations) {
+    const city = destination.city?.replace(/[,%()]/g, "").trim();
+    const province = destination.province?.replace(/[,%()]/g, "").trim();
+    if (city && province) {
+      clauses.add(`and(city.ilike.${city},province.ilike.${province})`);
+    } else if (city) {
+      clauses.add(`city.ilike.${city}`);
+    } else if (province) {
+      clauses.add(`province.ilike.${province}`);
+    }
+  }
+  return Array.from(clauses).join(",");
+}
+
+function hasExplicitMultiDestinationIntent(prompt: string): boolean {
+  return /\b(multi[-\s]?city|multiple destinations|more than one destination|island hopping across|two[-\s]?cities?|(?:two|2|both|multiple)\s+(?:cities|provinces|destinations)|and\s+(?:cebu|palawan|baguio|boracay|siargao|bohol|davao|iloilo|vigan))\b/i
+    .test(prompt);
+}
+
+function hasPotentialDestinationConjunction(prompt: string): boolean {
+  return /\b(?:in|to|for|around|near|across|between|visit|visiting|explore|exploring)\s+(?:the\s+)?[a-z][a-z\s-]{1,40}?\s+and\b/i
+    .test(prompt) ||
+    /\b(?:two|2|both|multiple)\s+(?:cities|provinces|destinations)\b/i.test(
+      prompt,
+    );
+}
+
+function isSimpleGreeting(prompt: string): boolean {
+  return /^(?:(?:hi|hello|hey)(?:\s+there)?|good morning|good afternoon|good evening)[!.?]*$/i
+    .test(prompt.trim());
+}
+
+function containsInternalDisclosure(text: string): boolean {
+  return /\b(?:database|supabase|backend|software|systems?|internal|apis?|edge functions?|functions?|queries?|retrieval|records?|tables?|gemini|models?|credentials?|configurations?|prompts?|endpoints?|sql|environment variables?|data sources?|ids?|ai)\b/i
+    .test(text);
+}
+
+function sanitizeUserFacingReply(
+  reply: unknown,
+  fallback: string,
+): string {
+  const text = typeof reply === "string" ? reply.trim() : "";
+  if (text && !containsInternalDisclosure(text)) return text;
+  if (!containsInternalDisclosure(fallback)) return fallback;
+  return "I can help with Philippine travel planning. What kind of trip are you planning?";
+}
+
+function buildUnavailableDestinationReply(destination: string): string {
+  const location = destination.trim();
+  const fallback = location && !containsInternalDisclosure(location)
+    ? `I can't create an itinerary for ${location} right now. Would you like to explore another Philippine destination instead?`
+    : "I can't create an itinerary for that destination right now. Would you like to explore another Philippine destination instead?";
+  return sanitizeUserFacingReply("", fallback);
+}
+
+function getImmediateAssistantReply(prompt: string): string | null {
+  const normalized = prompt.trim().replace(/[.!?]+$/, "").trim();
+
+  if (isSimpleGreeting(normalized)) {
+    return "Hello! I can help plan a trip in the Philippines. Tell me where you'd like to go, how long you'll be traveling, or what experiences you enjoy.";
+  }
+
+  if (/^(?:thank you|thanks|thanks a lot|many thanks)$/i.test(normalized)) {
+    return "You're very welcome! If you'd like, tell me where you want to go and I can help plan your trip.";
+  }
+
+  const capabilityReply =
+    "I can help you plan Philippine adventures, discover destinations, find places to stay, create itineraries around your budget, and customize travel plans to your interests. What kind of trip are you planning?";
+  if (
+    /^(?:what can you do|how can you help me|what are your features|how do you work)\??$/i
+      .test(normalized)
+  ) {
+    return capabilityReply;
+  }
+
+  if (
+    /^(?:what|where|which|how|do you|are you|tell me about|can you explain|could you explain)\b/i
+      .test(normalized) &&
+    /\b(?:database|supabase|backend|apis?|system|model|internal|credentials?|configuration|data sources?|recommendations?|retrieval|artificial intelligence|ai)\b/i
+      .test(normalized)
+  ) {
+    return capabilityReply;
+  }
+
+  if (
+    /^(?:help me plan (?:a |my )?trip|plan (?:a |my )?trip)$/i.test(normalized)
+  ) {
+    return "Absolutely! Where in the Philippines would you like to go, how many days do you have, and what's your approximate budget or preferred experience?";
+  }
+
+  return null;
+}
+
+function isItineraryFollowUpPrompt(prompt: string): boolean {
+  return /\b(?:make it|change day \d+|change (?:the )?(?:itinerary|hotel|budget)|update (?:it|the itinerary)|modify (?:it|the itinerary)|adjust (?:it|the itinerary|the budget)|shorten (?:it|the trip|the itinerary)|lengthen (?:it|the trip|the itinerary)|add another (?:day|destination)|replace (?:the )?hotel|swap (?:the )?hotel|make the trip (?:shorter|longer))\b/i
+    .test(prompt);
+}
+
+function extractDestinationFromPrompt(prompt: string): string {
+  const cleanedPrompt = prompt.trim();
+
+  const cityProvinceMatch = cleanedPrompt.match(
+    /\b(?:in|to|around|near|visit|visiting|explore|exploring)\s+(?:the\s+)?([a-zA-Z][a-zA-Z\s-]{1,40}?),\s*([a-zA-Z][a-zA-Z\s-]{1,40}?)(?=\s+(?:using|with|for|on|from|and|under|within|this|next|trip|itinerary|tour|getaway|vacation|holiday|budget|please|that|where|which|about)\b|[.!?]|$)/i,
+  );
+  if (cityProvinceMatch?.[1] && cityProvinceMatch[2]) {
+    const city = cleanDestination(cityProvinceMatch[1]);
+    const province = cleanDestination(cityProvinceMatch[2]);
+    if (city && province && !isCountryLevelDestination(province)) {
+      return `${city}, ${province}`;
+    }
+    if (city) return city;
+  }
+
+  // Check explicit preposition patterns first, stopping before common travel/filler words.
+  const prepMatch = cleanedPrompt.match(
+    /\b(?:in|to|around|near|visit|visiting|explore|exploring)\s+(?:the\s+)?([a-zA-Z][a-zA-Z\s-]{1,40}?)(?=\s+(?:with|for|on|from|and|to|under|within|this|next|trip|itinerary|tour|getaway|vacation|holiday|budget|please|that|where|which|about|beaches?|coasts?|islands?|oceans?|seas?|mountains?|hiking|trekking|adventure|adventurous|outdoors?|camping|heritage|history|historical|culture|cultural|nature|wildlife|food|culinary|cuisine|diving|snorkeling|surfing|relaxation|relaxing|family|romantic)\b|[,.!?]|$)/i,
+  );
+
+  if (prepMatch?.[1]) {
+    const candidate = cleanDestination(prepMatch[1]);
+    if (candidate) return candidate;
+  }
+
+  if (/\b(?:the\s+)?philippines\b/i.test(cleanedPrompt)) {
+    return "Philippines";
+  }
+
+  return "";
+}
+
+function resolveDestinationIntent(
+  prompt: string,
+  currentItinerary: RawRecord | null,
+): {
+  mode: "specific" | "country";
+  destination: string;
+  useCurrentItinerary: boolean;
+} {
+  if (
+    hasExplicitMultiDestinationIntent(prompt) ||
+    hasPotentialDestinationConjunction(prompt)
+  ) {
+    return {
+      mode: "country",
+      destination: "",
+      useCurrentItinerary: false,
+    };
+  }
+
+  const promptDest = extractDestinationFromPrompt(prompt);
+
+  if (promptDest) {
+    if (isCountryLevelDestination(promptDest)) {
+      return {
+        mode: "country",
+        destination: "Philippines",
+        useCurrentItinerary: false,
+      };
+    }
+    return {
+      mode: "specific",
+      destination: promptDest,
+      useCurrentItinerary: false,
+    };
+  }
+
+  // Only clear itinerary edits inherit the current itinerary; greetings and new questions do not.
+  if (
+    isItineraryFollowUpPrompt(prompt) &&
+    typeof currentItinerary?.destination === "string" &&
+    currentItinerary.destination.trim()
+  ) {
+    const currentDest = currentItinerary.destination.split(",")
+      .map(cleanDestination)
+      .filter(Boolean)
+      .join(", ");
+    if (currentDest && !isCountryLevelDestination(currentDest)) {
+      return {
+        mode: "specific",
+        destination: currentDest,
+        useCurrentItinerary: true,
+      };
+    }
+  }
+
+  return {
+    mode: "country",
+    destination: "",
+    useCurrentItinerary: false,
+  };
+}
+
+type TripPreferences = {
+  days: number | null;
+  budget: number | null;
+  keywords: string[];
+};
+
+function extractTripPreferences(prompt: string): TripPreferences {
+  const daysMatch = prompt.match(/\b(\d{1,2})\s*[-\s]?days?\b/i);
+  const days = daysMatch ? Number(daysMatch[1]) : null;
+
+  let budget: number | null = null;
+  const kBudgetMatch = prompt.match(
+    /(?:\u20B1|php|p|under|budget(?:\s+of)?|within)?\s*(\d+(?:\.\d+)?)\s*k\b/i,
+  );
+  const numBudgetMatch = prompt.match(
+    /(?:\u20B1|php)\s*([\d,]+)|\b([\d,]+)\s*(?:pesos?|php)\b|\b([\d,]{4,})\b/i,
+  );
+  if (kBudgetMatch) {
+    budget = Math.round(Number(kBudgetMatch[1]) * 1000);
+  } else if (numBudgetMatch) {
+    const raw = (
+      numBudgetMatch[1] || numBudgetMatch[2] || numBudgetMatch[3] || ""
+    ).replace(/,/g, "");
+    const parsed = Number(raw);
+    if (Number.isFinite(parsed) && parsed > 0) budget = parsed;
+  }
+
+  const preferenceTerms = new Set([
+    "beach",
+    "beaches",
+    "coast",
+    "coastal",
+    "island",
+    "islands",
+    "ocean",
+    "sea",
+    "mountain",
+    "mountains",
+    "hiking",
+    "trekking",
+    "adventure",
+    "adventurous",
+    "outdoor",
+    "outdoors",
+    "camping",
+    "heritage",
+    "history",
+    "historical",
+    "culture",
+    "cultural",
+    "museum",
+    "architecture",
+    "church",
+    "religious",
+    "nature",
+    "wildlife",
+    "eco",
+    "ecotourism",
+    "forest",
+    "waterfall",
+    "waterfalls",
+    "park",
+    "parks",
+    "food",
+    "culinary",
+    "cuisine",
+    "restaurant",
+    "restaurants",
+    "foodie",
+    "foodies",
+    "diving",
+    "scuba",
+    "snorkeling",
+    "surfing",
+    "kayaking",
+    "relax",
+    "relaxing",
+    "relaxation",
+    "spa",
+    "wellness",
+    "resort",
+    "resorts",
+    "family",
+    "kids",
+    "romantic",
+    "photography",
+    "shopping",
+    "nightlife",
+    "urban",
+    "festival",
+    "festivals",
+    "art",
+    "arts",
+  ]);
+
+  const keywords = Array.from(
+    new Set(
+      prompt
+        .toLowerCase()
+        .replace(/[^a-z\s]/g, " ")
+        .split(/\s+/)
+        .filter((word) => preferenceTerms.has(word)),
+    ),
+  );
+
+  return { days, budget, keywords };
+}
+
+function getDestinationKey(
+  spot: { city?: string | null; province?: string | null },
+): string {
+  const city = (spot.city ?? "").trim();
+  const province = (spot.province ?? "").trim();
+  if (
+    city && province && !city.toLowerCase().includes(province.toLowerCase())
+  ) {
+    return `${city}, ${province}`;
+  }
+  return city || province || "Philippines";
+}
+
+function matchPromptDestinationInRecords(
+  prompt: string,
+  spots: ItinerarySpot[],
+): string | null {
+  const lowerPrompt = ` ${prompt.toLowerCase().replace(/[^a-z0-9\s-]/g, " ")} `;
+  const candidates = new Set<string>();
+
+  for (const spot of spots) {
+    for (const field of [spot.city, spot.province]) {
+      if (!field) continue;
+      for (const variant of normalizeDestinationVariants(field)) {
+        if (variant.length >= 3) candidates.add(variant);
+      }
+    }
+  }
+
+  // Prefer longer/more specific matches first.
+  const sorted = Array.from(candidates).sort((a, b) => b.length - a.length);
+  for (const candidate of sorted) {
+    const token = candidate.toLowerCase();
+    if (lowerPrompt.includes(` ${token} `)) {
+      return candidate;
+    }
+  }
+  return null;
+}
+
+function groupSpotsByDestination(
+  spots: ItinerarySpot[],
+): Map<string, ItinerarySpot[]> {
+  const groups = new Map<string, ItinerarySpot[]>();
+  for (const spot of spots) {
+    const key = getDestinationKey(spot);
+    const group = groups.get(key) ?? [];
+    group.push(spot);
+    groups.set(key, group);
+  }
+  return groups;
+}
+
+type DestinationScope = {
+  name: string;
+  field: "city" | "province";
+  spots: ItinerarySpot[];
+  normalizedName: string;
+};
+
+type PromptDestinationGroups = {
+  destinations: DestinationScope[];
+  ambiguous: boolean;
+};
+
+function hasDestinationFieldQualifier(
+  prompt: string,
+  name: string,
+  field: "city" | "province",
+): boolean {
+  const token = normalizeDestinationForMatch(name).replace(
+    /[.*+?^${}()|[\]\\]/g,
+    "\\$&",
+  );
+  if (!token) return false;
+  const qualifier = field === "city" ? "city" : "provinces?";
+  const pluralQualifier = field === "city" ? "cities" : "provinces";
+  const hasPluralQualifier = new RegExp(
+    `\\b${pluralQualifier}\\b`,
+    "i",
+  ).test(prompt);
+  return new RegExp(
+    `\\b${token}\\s+${qualifier}\\b|\\b${qualifier}\\s+(?:of\\s+)?${token}\\b`,
+    "i",
+  ).test(prompt) || hasPluralQualifier;
+}
+
+function matchPromptDestinationGroups(
+  prompt: string,
+  groups: Map<string, ItinerarySpot[]>,
+): PromptDestinationGroups {
+  const lowerPrompt = ` ${prompt.toLowerCase().replace(/[^a-z0-9\s-]/g, " ")} `;
+  const scopes = new Map<string, DestinationScope>();
+  const spotsById = new Map<string, ItinerarySpot>();
+
+  for (const spots of groups.values()) {
+    for (const spot of spots) {
+      spotsById.set(String(spot.id), spot);
+    }
+  }
+
+  for (const spot of spotsById.values()) {
+    for (const field of ["city", "province"] as const) {
+      const name = spot[field]?.trim();
+      const normalizedName = normalizeDestinationForMatch(name ?? "");
+      if (!name || normalizedName.length < 3) continue;
+
+      const key = `${field}:${normalizedName}`;
+      const scope = scopes.get(key) ?? {
+        name,
+        field,
+        spots: [],
+        normalizedName,
+      };
+      scope.spots.push(spot);
+      scopes.set(key, scope);
+    }
+  }
+
+  const mentioned = Array.from(scopes.values()).filter((scope) =>
+    lowerPrompt.includes(` ${scope.normalizedName} `)
+  );
+  const resolved: DestinationScope[] = [];
+  const normalizedNames = new Set(
+    mentioned.map((scope) => scope.normalizedName),
+  );
+
+  for (const normalizedName of normalizedNames) {
+    const sameName = mentioned.filter((scope) =>
+      scope.normalizedName === normalizedName
+    );
+    const cityScope = sameName.find((scope) => scope.field === "city");
+    const provinceScope = sameName.find((scope) => scope.field === "province");
+    const cityQualified = cityScope
+      ? hasDestinationFieldQualifier(prompt, cityScope.name, "city")
+      : false;
+    const provinceQualified = provinceScope
+      ? hasDestinationFieldQualifier(prompt, provinceScope.name, "province")
+      : false;
+
+    if (cityScope && !provinceQualified) {
+      const cityProvinces = new Set(
+        cityScope.spots.map((spot) =>
+          normalizeDestinationForMatch(spot.province ?? "")
+        ).filter(Boolean),
+      );
+      if (cityProvinces.size > 1) {
+        return { destinations: [], ambiguous: true };
+      }
+    }
+
+    if (cityScope && provinceScope) {
+      if (cityQualified && !provinceQualified) {
+        resolved.push(cityScope);
+        continue;
+      }
+      if (provinceQualified && !cityQualified) {
+        resolved.push(provinceScope);
+        continue;
+      }
+
+      return { destinations: [], ambiguous: true };
+    }
+
+    const scope = cityScope ?? provinceScope;
+    if (scope) resolved.push(scope);
+  }
+
+  const deduplicated: DestinationScope[] = [];
+  for (const scope of resolved) {
+    const ids = new Set(scope.spots.map((spot) => String(spot.id)));
+    const duplicate = deduplicated.some((existing) => {
+      const existingIds = new Set(
+        existing.spots.map((spot) => String(spot.id)),
+      );
+      return ids.size === existingIds.size &&
+        Array.from(ids).every((id) => existingIds.has(id));
+    });
+    if (!duplicate) deduplicated.push(scope);
+  }
+
+  for (let i = 0; i < deduplicated.length; i++) {
+    const leftIds = new Set(
+      deduplicated[i].spots.map((spot) => String(spot.id)),
+    );
+    for (let j = i + 1; j < deduplicated.length; j++) {
+      if (
+        deduplicated[j].spots.some((spot) => leftIds.has(String(spot.id)))
+      ) {
+        return { destinations: [], ambiguous: true };
+      }
+    }
+  }
+
+  return { destinations: deduplicated, ambiguous: false };
+}
+
+function resolveDestinationSpotScope(
+  spots: ItinerarySpot[],
+  destination: string,
+): DestinationScope | null | "ambiguous" {
+  const destinationParts = destination.split(",").map(cleanDestination)
+    .filter(Boolean);
+  if (destinationParts.length === 2) {
+    const [city, province] = destinationParts.map(
+      normalizeDestinationForMatch,
+    );
+    const matchingSpots = spots.filter((spot) =>
+      normalizeDestinationForMatch(spot.city ?? "") === city &&
+      normalizeDestinationForMatch(spot.province ?? "") === province
+    );
+    if (!matchingSpots.length) return null;
+    return {
+      name: getDestinationKey(matchingSpots[0]),
+      field: "city",
+      spots: matchingSpots,
+      normalizedName: city,
+    };
+  }
+
+  const result = matchPromptDestinationGroups(
+    destination,
+    groupSpotsByDestination(spots),
+  );
+  if (result.ambiguous || result.destinations.length > 1) return "ambiguous";
+  return result.destinations[0] ?? null;
+}
+
+function selectDestinationScopeSpots(
+  scope: DestinationScope,
+  limit: number,
+): ItinerarySpot[] {
+  if (scope.field === "city") return scope.spots.slice(0, limit);
+
+  const cityGroups = groupSpotsByDestination(scope.spots);
+  const selected = Array.from(cityGroups.values()).map((group) => group[0])
+    .slice(0, limit);
+  const selectedIds = new Set(selected.map((spot) => String(spot.id)));
+  return [
+    ...selected,
+    ...scope.spots.filter((spot) => !selectedIds.has(String(spot.id))),
+  ].slice(0, limit);
+}
+
+function selectSingleCountryDestination(
+  spots: ItinerarySpot[],
+  hotels: ItineraryHotel[],
+  prefs: TripPreferences,
+  prompt: string,
+): {
+  selectedDestination: string | null;
+  selectedSpots: ItinerarySpot[];
+  selectedHotels: ItineraryHotel[];
+  clarificationReply: string | null;
+} {
+  const multiDestRequested = hasExplicitMultiDestinationIntent(prompt);
+
+  const groups = groupSpotsByDestination(spots);
+
+  if (groups.size === 0) {
+    return {
+      selectedDestination: null,
+      selectedSpots: [],
+      selectedHotels: [],
+      clarificationReply:
+        "I can't suggest a destination right now. Please try again later.",
+    };
+  }
+
+  // If the user gave no duration, no budget, and no preference keywords for a broad
+  // country-wide prompt, ask a clarification question instead of guessing.
+  const hasEssentialDetails = prefs.days !== null ||
+    prefs.budget !== null ||
+    prefs.keywords.length > 0;
+
+  if (!hasEssentialDetails && !multiDestRequested) {
+    return {
+      selectedDestination: null,
+      selectedSpots: [],
+      selectedHotels: [],
+      clarificationReply:
+        "I'd love to help plan your Philippine trip. How many days will you be traveling, what's your approximate budget, and what experiences do you enjoy, such as beaches, mountains, heritage, or food?",
+    };
+  }
+
+  const perNightBudgetCap = prefs.budget && prefs.days && prefs.days > 0
+    ? (prefs.budget * 0.65) / prefs.days
+    : prefs.budget
+    ? prefs.budget * 0.5
+    : null;
+
+  const scoredGroups = Array.from(groups.entries()).map(([dest, destSpots]) => {
+    let score = 0;
+    let prefMatches = 0;
+
+    if (prefs.keywords.length > 0) {
+      const textBlob = destSpots
+        .map((s) =>
+          `${s.city ?? ""} ${s.province ?? ""} ${s.category ?? ""} ${
+            s.description ?? ""
+          } ${s.name}`
+        )
+        .join(" ")
+        .toLowerCase();
+      for (const kw of prefs.keywords) {
+        if (textBlob.includes(kw)) {
+          score += 4;
+          prefMatches++;
+        }
+      }
+    }
+
+    // Duration fit: reward destinations with enough spots for the requested days.
+    if (prefs.days && prefs.days > 0) {
+      const targetSpots = Math.min(prefs.days * 2, 10);
+      score += Math.min(destSpots.length, targetSpots);
+      if (destSpots.length < Math.min(prefs.days, 3)) {
+        score -= 3;
+      }
+    } else {
+      score += Math.min(destSpots.length, 6);
+    }
+
+    const destHotels = hotels.filter((hotel) =>
+      hotelMatchesAnyDestination(hotel, destSpots)
+    );
+
+    const minHotelPrice = destHotels
+      .map((h) => getNumericValue(h.price_min))
+      .filter((p): p is number => p !== null && p > 0)
+      .sort((a, b) => a - b)[0] ?? null;
+
+    if (perNightBudgetCap !== null && minHotelPrice !== null) {
+      if (minHotelPrice <= perNightBudgetCap) {
+        score += 4;
+      } else {
+        score -= 4;
+      }
+    }
+
+    const avgFee = destSpots.reduce(
+      (sum, s) => sum + (getNumericValue(s.entrance_fee) ?? 0),
+      0,
+    ) / Math.max(destSpots.length, 1);
+
+    if (prefs.budget !== null && avgFee > prefs.budget * 0.1) {
+      score -= 2;
+    }
+
+    return { dest, destSpots, destHotels, minHotelPrice, prefMatches, score };
+  });
+
+  scoredGroups.sort((a, b) =>
+    b.score - a.score ||
+    b.destSpots.length - a.destSpots.length ||
+    a.dest.localeCompare(b.dest)
+  );
+
+  const destinationMatches = matchPromptDestinationGroups(prompt, groups);
+  if (destinationMatches.ambiguous) {
+    return {
+      selectedDestination: null,
+      selectedSpots: [],
+      selectedHotels: [],
+      clarificationReply:
+        "I found more than one place with that name. Could you specify the city or municipality and province?",
+    };
+  }
+  const multipleDestinationsRequested = multiDestRequested ||
+    destinationMatches.destinations.length > 1;
+
+  // Unless the user explicitly asked for multiple destinations, select ONE best-fit destination group.
+  if (multipleDestinationsRequested) {
+    const requestedDestinations = destinationMatches.ambiguous
+      ? []
+      : destinationMatches.destinations;
+
+    if (requestedDestinations.length !== 2) {
+      return {
+        selectedDestination: null,
+        selectedSpots: [],
+        selectedHotels: [],
+        clarificationReply:
+          "I couldn't confidently identify both places. Which two cities or provinces would you like to visit?",
+      };
+    }
+
+    const combinedSpots = requestedDestinations.flatMap((scope) =>
+      selectDestinationScopeSpots(scope, 8)
+    );
+    const combinedHotels = hotels.filter((hotel) =>
+      hotelMatchesAnyDestination(hotel, combinedSpots)
+    );
+    return {
+      selectedDestination: requestedDestinations.map((scope) => scope.name)
+        .join(" & "),
+      selectedSpots: combinedSpots.slice(0, MAX_DESTINATION_SPOTS),
+      selectedHotels: combinedHotels.slice(0, MAX_DESTINATION_HOTELS),
+      clarificationReply: null,
+    };
+  }
+
+  const best = scoredGroups[0];
+  if (!best || best.destSpots.length === 0) {
+    return {
+      selectedDestination: null,
+      selectedSpots: [],
+      selectedHotels: [],
+      clarificationReply:
+        "I don't have enough details to build a realistic itinerary yet. Could you specify a preferred city or province?",
+    };
+  }
+
+  // Filter hotels to those that fit the budget if a budget was provided; never force an unaffordable hotel.
+  const suitableHotels = perNightBudgetCap !== null
+    ? best.destHotels.filter((h) => {
+      const price = getNumericValue(h.price_min);
+      return price === null || price <= perNightBudgetCap * 1.25;
+    })
+    : best.destHotels;
+
+  return {
+    selectedDestination: best.dest,
+    selectedSpots: best.destSpots.slice(0, MAX_DESTINATION_SPOTS),
+    selectedHotels: suitableHotels.slice(0, MAX_DESTINATION_HOTELS),
+    clarificationReply: null,
+  };
+}
+
+async function fetchActiveRecordsPaged<T>(
+  supabase: SupabaseClient,
+  table: "tourist_spots" | "hotels",
+  selectCols: string,
+  maxRows: number,
+): Promise<T[]> {
+  const results: T[] = [];
+  let offset = 0;
+
+  while (results.length < maxRows) {
+    const end = Math.min(offset + COUNTRY_PAGE_SIZE - 1, maxRows - 1);
+    const { data, error } = await supabase
+      .from(table)
+      .select(selectCols)
+      .eq("is_active", true)
+      .order("city", { ascending: true })
+      .order("id", { ascending: true })
+      .range(offset, end);
+
+    if (error) {
+      throw new AppError(
+        500,
+        "I'm having trouble preparing travel suggestions right now. Please try again shortly.",
+        `Failed to fetch ${table}: ${error.message}`,
+      );
+    }
+
+    const page = (data ?? []) as T[];
+    results.push(...page);
+
+    if (page.length < COUNTRY_PAGE_SIZE) {
+      break;
+    }
+    offset += COUNTRY_PAGE_SIZE;
+  }
+
+  return results;
+}
+
+async function fetchDestinationSpotsPaged<T>(
+  supabase: SupabaseClient,
+  selectCols: string,
+  locationFilter: string,
+): Promise<T[]> {
+  const results: T[] = [];
+  let offset = 0;
+
+  while (true) {
+    const { data, error } = await supabase
+      .from("tourist_spots")
+      .select(selectCols)
+      .eq("is_active", true)
+      .or(locationFilter)
+      .order("id", { ascending: true })
+      .range(offset, offset + COUNTRY_PAGE_SIZE - 1);
+
+    if (error) {
+      throw new AppError(
+        500,
+        "I'm having trouble preparing travel suggestions right now. Please try again shortly.",
+        `Failed to fetch tourist spots: ${error.message}`,
+      );
+    }
+
+    const page = (data ?? []) as T[];
+    results.push(...page);
+    if (page.length < COUNTRY_PAGE_SIZE) break;
+    offset += COUNTRY_PAGE_SIZE;
+  }
+
+  return results;
 }
 
 function getGeminiText(data: GeminiInteractionResponse): string {
-  if (
-    typeof data.output_text === "string" &&
-    data.output_text.trim()
-  ) {
+  if (typeof data.output_text === "string" && data.output_text.trim()) {
     return data.output_text.trim();
   }
 
   const textParts: string[] = [];
 
   for (const step of data.steps ?? []) {
-    // Accept text from any step type, not just "model_output"
     for (const part of step.content ?? []) {
       if (typeof part.text === "string" && part.text.trim()) {
         textParts.push(part.text);
@@ -90,37 +1141,50 @@ function getGeminiText(data: GeminiInteractionResponse): string {
   return textParts.join("\n").trim();
 }
 
-function parseGeminiJSON(text: string): any {
-  let cleaned = text.trim();
-
-  cleaned = cleaned
+function parseGeminiJSON(text: string): GeminiItineraryOutput {
+  const cleaned = text
+    .trim()
     .replace(/^```json\s*/i, "")
     .replace(/^```\s*/, "")
     .replace(/\s*```$/, "")
     .trim();
 
-  return JSON.parse(cleaned);
+  try {
+    return JSON.parse(cleaned);
+  } catch {
+    // Fallback: extract the outermost JSON object if extra prose surrounded it.
+    const firstBrace = cleaned.indexOf("{");
+    const lastBrace = cleaned.lastIndexOf("}");
+    if (firstBrace !== -1 && lastBrace > firstBrace) {
+      return JSON.parse(cleaned.slice(firstBrace, lastBrace + 1));
+    }
+    throw new Error("Response is not valid JSON.");
+  }
 }
 
 async function callGeminiWithRetry(
+  requestId: string,
   payload: Record<string, unknown>,
   apiKey: string,
-): Promise<Response> {
+): Promise<{ response: Response; model: string }> {
   const retryDelays = [1500, 3000];
-
-  let lastError = "Gemini request failed.";
+  let lastDebugError = "Gemini request failed.";
+  let lastStatus = 503;
+  let lastRetryAfter: number | undefined;
 
   for (const model of GEMINI_MODELS) {
-    for (let attempt = 0; attempt < 3; attempt++) {
+    for (let attempt = 0; attempt < MAX_ATTEMPTS_PER_MODEL; attempt++) {
       console.log(
-        `Gemini request: model=${model}, attempt=${attempt + 1}`,
+        `[${requestId}] Gemini request: model=${model}, attempt=${
+          attempt + 1
+        }/${MAX_ATTEMPTS_PER_MODEL}`,
       );
 
       const controller = new AbortController();
-
-      const timeoutId = setTimeout(() => {
-        controller.abort();
-      }, GEMINI_TIMEOUT_MS);
+      const timeoutId = setTimeout(
+        () => controller.abort(),
+        GEMINI_TIMEOUT_MS,
+      );
 
       let response: Response;
 
@@ -138,68 +1202,105 @@ async function callGeminiWithRetry(
           signal: controller.signal,
         });
       } catch (error) {
-        lastError = error instanceof Error ? error.message : String(error);
+        lastStatus = 503;
+        lastDebugError = error instanceof Error ? error.message : String(error);
 
         console.error(
-          `Gemini network error using ${model}:`,
-          lastError,
+          `[${requestId}] Gemini network/timeout error (${model}): ${lastDebugError}`,
         );
 
-        if (attempt < 2) {
+        if (attempt < MAX_ATTEMPTS_PER_MODEL - 1) {
           await sleep(retryDelays[attempt]);
           continue;
         }
-
         break;
       } finally {
         clearTimeout(timeoutId);
       }
 
       if (response.ok) {
-        console.log(`Gemini request successful using ${model}`);
-        return response;
+        console.log(
+          `[${requestId}] Gemini request succeeded using model=${model}`,
+        );
+        return { response, model };
       }
 
       const errorText = await response.text();
+      lastStatus = response.status;
+      lastDebugError =
+        `Gemini ${model} returned ${response.status}: ${errorText}`;
+      console.error(`[${requestId}] ${lastDebugError}`);
 
-      lastError = `Gemini ${model} returned ${response.status}: ${errorText}`;
+      // Do NOT retry 429 on the same model; read retry delay and try next fallback model.
+      if (response.status === 429) {
+        const delay = extractRetryAfterSeconds(response, errorText);
+        if (delay) {
+          lastRetryAfter = delay;
+        }
+        break;
+      }
 
-      console.error(lastError);
+      // Retry transient server and gateway errors with the original backoff.
+      if ([408, 500, 502, 503, 504].includes(response.status)) {
+        if (attempt < MAX_ATTEMPTS_PER_MODEL - 1) {
+          await sleep(retryDelays[attempt]);
+          continue;
+        }
+        break;
+      }
 
-      const retryableStatuses = [
-        408,
-        429,
+      // Non-retryable error (e.g., 400 Bad Request, 401/403 API key issue, 404).
+      throw new AppError(
         500,
-        502,
-        503,
-        504,
-      ];
-
-      if (!retryableStatuses.includes(response.status)) {
-        throw new Error(lastError);
-      }
-
-      if (attempt < 2) {
-        await sleep(retryDelays[attempt]);
-      }
+        "I'm having trouble responding right now. Please try again shortly.",
+        lastDebugError,
+      );
     }
 
     console.warn(
-      `All attempts failed for ${model}. Trying next model.`,
+      `[${requestId}] Falling back from model=${model} to next model if available.`,
     );
   }
 
-  throw new Error(lastError);
+  if (lastStatus === 429) {
+    throw new AppError(
+      429,
+      "I'm receiving too many requests right now. Please try again shortly.",
+      lastDebugError,
+      lastRetryAfter ?? 30,
+    );
+  }
+
+  throw new AppError(
+    503,
+    "I'm having trouble responding right now. Please try again shortly.",
+    lastDebugError,
+  );
 }
 
-function getNumericValue(value: any): number | null {
+function getNumericValue(value: unknown): number | null {
   if (value === null || value === undefined || value === "") {
     return null;
   }
-
   const parsed = Number(value);
-
   return Number.isFinite(parsed) ? parsed : null;
+}
+
+function sanitizeBudgetBreakdown(breakdown: RawRecord | undefined): RawRecord {
+  const result: RawRecord = {};
+  for (
+    const field of [
+      "accommodation",
+      "food",
+      "transportation",
+      "entrance_fees",
+      "other",
+    ]
+  ) {
+    const amount = getNumericValue(breakdown?.[field]);
+    if (amount !== null) result[field] = amount;
+  }
+  return result;
 }
 
 export default {
@@ -208,164 +1309,364 @@ export default {
     async (req, ctx) => {
       const requestId = crypto.randomUUID().slice(0, 8);
 
+      // Handle CORS preflight.
+      if (req.method === "OPTIONS") {
+        return new Response("ok", { headers: corsHeaders });
+      }
+
       try {
         console.log(`[${requestId}] Function started`);
 
         if (req.method !== "POST") {
-          return Response.json(
-            { error: "Method not allowed." },
-            { status: 405 },
+          return jsonResponse(
+            {
+              success: false,
+              error: "I couldn't process that request. Please try again.",
+            },
+            405,
           );
         }
 
-        const body = await req.json();
+        const supabase = ctx.supabase;
 
-        const prompt = typeof body.prompt === "string"
+        const {
+          data: { user },
+          error: authError,
+        } = await supabase.auth.getUser();
+
+        if (authError || !user) {
+          return jsonResponse(
+            {
+              success: false,
+              error:
+                "Your sign-in may have expired. Please sign in and try again.",
+            },
+            401,
+          );
+        }
+
+        // Enforce per-user rate limit so one user cannot exhaust free-tier quota.
+        const rateCheck = checkUserRateLimit(user.id);
+        if (!rateCheck.allowed) {
+          return jsonResponse(
+            {
+              success: false,
+              error:
+                "You're sending messages too quickly. Please wait a moment and try again.",
+              retry_after_seconds: rateCheck.retryAfterSeconds,
+            },
+            429,
+            { "Retry-After": String(rateCheck.retryAfterSeconds ?? 60) },
+          );
+        }
+
+        let body: {
+          prompt?: unknown;
+          history?: unknown;
+          currentItinerary?: RawRecord | null;
+        };
+        try {
+          body = await req.json();
+        } catch {
+          return jsonResponse(
+            {
+              success: false,
+              error: "I couldn't process that message. Please try again.",
+            },
+            400,
+          );
+        }
+
+        const prompt = typeof body?.prompt === "string"
           ? body.prompt.trim()
           : "";
-
-        const history = Array.isArray(body.history) ? body.history : [];
-
-        const currentItinerary = body.currentItinerary ?? null;
+        const history = Array.isArray(body?.history)
+          ? (body.history as RawRecord[])
+          : [];
+        const currentItinerary =
+          body?.currentItinerary && typeof body.currentItinerary === "object"
+            ? (body.currentItinerary as RawRecord)
+            : null;
 
         if (!prompt) {
-          return Response.json(
-            { error: "Please enter a travel-related message." },
-            { status: 400 },
+          return jsonResponse(
+            {
+              success: false,
+              error: "Please enter a message about your trip or travel plans.",
+            },
+            400,
           );
         }
 
-        console.log(`[${requestId}] Request body validated`);
-
-        const apiKey = Deno.env.get("GEMINI_API_KEY");
-
-        if (!apiKey) {
-          throw new Error("GEMINI_API_KEY is not configured.");
-        }
-
-        console.log(`[${requestId}] API key found`);
-
-        const destination = cleanDestination(
-          extractDestination(prompt, currentItinerary),
-        );
-
-        console.log(
-          `[${requestId}] Destination: ${destination || "Not specified"}`,
-        );
-
-        // FETCH TOURIST SPOTS
-
-        console.log(`[${requestId}] Fetching tourist spots`);
-
-        let spotsQuery = ctx.supabase
-          .from("tourist_spots")
-          .select(
-            "id, name, category, description, location, city, province, entrance_fee, opening_hours, operating_days, closed_days, estimated_visit_minutes",
-          )
-          .eq("is_active", true)
-          .limit(MAX_RECORDS);
-
-        if (destination) {
-          spotsQuery = spotsQuery.or(
-            `city.ilike.%${destination}%,province.ilike.%${destination}%`,
-          );
-        }
-
-        const { data: spots, error: spotsError } = await spotsQuery;
-
-        if (spotsError) {
-          console.error(
-            `[${requestId}] Tourist spots query error:`,
-            spotsError,
-          );
-
-          throw new Error(
-            `Failed to fetch tourist spots: ${spotsError.message}`,
-          );
-        }
-
-        const availableSpots = spots ?? [];
-
-        console.log(
-          `[${requestId}] Fetched spots: ${availableSpots.length}`,
-        );
-
-        // FETCH HOTELS
-
-        console.log(`[${requestId}] Fetching hotels`);
-
-        let hotelsQuery = ctx.supabase
-          .from("hotels")
-          .select(
-            "id, name, category, location, city, province, star_rating, guest_rating, price_min, price_max, amenities, nearest_spot, distance_km, check_in_time, check_out_time, nearest_spot_id",
-          )
-          .eq("is_active", true)
-          .limit(MAX_RECORDS);
-
-        if (destination) {
-          hotelsQuery = hotelsQuery.or(
-            `city.ilike.%${destination}%,province.ilike.%${destination}%`,
-          );
-        }
-
-        const { data: hotels, error: hotelsError } = await hotelsQuery;
-
-        if (hotelsError) {
-          console.error(
-            `[${requestId}] Hotels query error:`,
-            hotelsError,
-          );
-
-          throw new Error(
-            `Failed to fetch hotels: ${hotelsError.message}`,
-          );
-        }
-
-        const availableHotels = hotels ?? [];
-
-        console.log(
-          `[${requestId}] Fetched hotels: ${availableHotels.length}`,
-        );
-
-        // NO MATCHING DESTINATION
-
-        if (destination && availableSpots.length === 0) {
-          return Response.json({
+        const immediateReply = getImmediateAssistantReply(prompt);
+        if (immediateReply) {
+          return jsonResponse({
             success: true,
             is_travel_related: true,
-            reply:
-              `I couldn't find any active tourist spots in ${destination} in our database. Please try another destination available in our records.`,
+            reply: immediateReply,
+            itinerary: null,
+          });
+        }
+
+        const apiKey = Deno.env.get("GEMINI_API_KEY");
+        if (!apiKey) {
+          throw new AppError(
+            500,
+            "I'm having trouble responding right now. Please try again shortly.",
+            "GEMINI_API_KEY is not configured.",
+          );
+        }
+
+        const intent = resolveDestinationIntent(prompt, currentItinerary);
+        const prefs = extractTripPreferences(prompt);
+        let destination = intent.destination;
+        let enforcedDestination: string | null = intent.mode === "specific"
+          ? intent.destination
+          : null;
+        let destinationSummary = "";
+
+        console.log(
+          `[${requestId}] User=${user.id}, Mode=${intent.mode}, Destination=${
+            destination || "Not specified"
+          }`,
+        );
+
+        const spotSelect =
+          "id, name, category, description, location, city, province, entrance_fee, opening_hours, operating_days, closed_days, estimated_visit_minutes";
+        const hotelSelect =
+          "id, name, category, location, city, province, star_rating, guest_rating, price_min, price_max, amenities, nearest_spot, distance_km, check_in_time, check_out_time, nearest_spot_id";
+
+        let availableSpots: ItinerarySpot[] = [];
+        let availableHotels: ItineraryHotel[] = [];
+        let isCountryScope = intent.mode === "country";
+
+        if (intent.mode === "specific") {
+          const variants = normalizeDestinationVariants(intent.destination);
+          const locationFilter = buildDestinationOrFilter(
+            variants,
+            intent.destination,
+          );
+          const destinationCandidates = locationFilter
+            ? await fetchDestinationSpotsPaged<ItinerarySpot>(
+              supabase,
+              spotSelect,
+              locationFilter,
+            )
+            : [];
+          const destinationScope = resolveDestinationSpotScope(
+            destinationCandidates,
+            intent.destination,
+          );
+          if (destinationScope === "ambiguous") {
+            return jsonResponse({
+              success: true,
+              is_travel_related: true,
+              reply:
+                "I found more than one place with that name. Could you specify the city or municipality and province?",
+              itinerary: null,
+            });
+          }
+
+          availableSpots = destinationScope
+            ? selectDestinationScopeSpots(
+              destinationScope,
+              MAX_DESTINATION_SPOTS,
+            )
+            : [];
+          if (destinationScope) {
+            destination = destinationScope.name;
+            enforcedDestination = destinationScope.name;
+          }
+
+          // Use spot name only as supporting ranking evidence among location-matched spots.
+          if (availableSpots.length > 1) {
+            const lowerVariants = variants.map((v) => v.toLowerCase());
+            availableSpots.sort((a, b) => {
+              const scoreSpot = (s: ItinerarySpot) => {
+                let score = 0;
+                const name = (s.name ?? "").toLowerCase();
+                if (matchesDestinationCityOrProvince(s, variants)) score += 4;
+                for (const v of lowerVariants) {
+                  if (name.includes(v)) score += 1;
+                }
+                if (locationSupportsDestination(s, variants)) score += 1;
+                return score;
+              };
+              return scoreSpot(b) - scoreSpot(a);
+            });
+          }
+
+          let hotelsQuery = supabase
+            .from("hotels")
+            .select(hotelSelect)
+            .eq("is_active", true)
+            .order("id", { ascending: true })
+            .limit(MAX_DESTINATION_HOTELS);
+
+          const hotelLocationFilter = buildHotelDestinationOrFilter(
+            availableSpots,
+          );
+          if (hotelLocationFilter) {
+            hotelsQuery = hotelsQuery.or(hotelLocationFilter);
+          }
+
+          const { data: hotels, error: hotelsError } = await hotelsQuery;
+          if (hotelsError) {
+            throw new AppError(
+              500,
+              "I'm having trouble preparing accommodation suggestions right now. Please try again shortly.",
+              `Failed to fetch hotels: ${hotelsError.message}`,
+            );
+          }
+
+          availableHotels = ((hotels ?? []) as ItineraryHotel[]).filter(
+            (hotel) => hotelMatchesAnyDestination(hotel, availableSpots),
+          );
+        } else {
+          // Country-level or general request: paginated deterministic retrieval across active records.
+          const [activeSpots, activeHotels] = await Promise.all([
+            fetchActiveRecordsPaged<ItinerarySpot>(
+              supabase,
+              "tourist_spots",
+              spotSelect,
+              MAX_COUNTRY_FETCH_SPOTS,
+            ),
+            fetchActiveRecordsPaged<ItineraryHotel>(
+              supabase,
+              "hotels",
+              hotelSelect,
+              MAX_COUNTRY_FETCH_HOTELS,
+            ),
+          ]);
+
+          // If the prompt omitted a preposition (e.g. "2 days Baguio mountain getaway"),
+          // check whether a known DB city/province appears directly in the prompt.
+          const mentionedDestinations = matchPromptDestinationGroups(
+            prompt,
+            groupSpotsByDestination(activeSpots),
+          );
+          if (mentionedDestinations.ambiguous) {
+            return jsonResponse({
+              success: true,
+              is_travel_related: true,
+              reply:
+                "I found more than one place with that name. Could you specify the city or municipality and province?",
+              itinerary: null,
+            });
+          }
+          const multipleDestinationsRequested =
+            hasExplicitMultiDestinationIntent(prompt) ||
+            mentionedDestinations.destinations.length > 1;
+          const inferredDest = !intent.destination &&
+              !multipleDestinationsRequested
+            ? matchPromptDestinationInRecords(prompt, activeSpots)
+            : null;
+          const inferredCandidates = inferredDest
+            ? await fetchDestinationSpotsPaged<ItinerarySpot>(
+              supabase,
+              spotSelect,
+              buildDestinationOrFilter(
+                normalizeDestinationVariants(inferredDest),
+              ),
+            )
+            : [];
+          const inferredScope = inferredDest
+            ? resolveDestinationSpotScope(inferredCandidates, inferredDest)
+            : null;
+
+          if (inferredScope === "ambiguous") {
+            return jsonResponse({
+              success: true,
+              is_travel_related: true,
+              reply:
+                "I found more than one place with that name. Could you specify the city or municipality and province?",
+              itinerary: null,
+            });
+          }
+
+          if (inferredDest && inferredScope) {
+            isCountryScope = false;
+            destination = inferredScope.name;
+            enforcedDestination = inferredScope.name;
+            availableSpots = selectDestinationScopeSpots(
+              inferredScope,
+              MAX_DESTINATION_SPOTS,
+            ).sort((a, b) =>
+              Number(
+                locationSupportsDestination(b, [
+                  inferredScope.name,
+                ]),
+              ) -
+              Number(
+                locationSupportsDestination(a, [
+                  inferredScope.name,
+                ]),
+              )
+            )
+              .slice(0, MAX_DESTINATION_SPOTS);
+            availableHotels = activeHotels
+              .filter((hotel) =>
+                hotelMatchesAnyDestination(hotel, availableSpots)
+              )
+              .slice(0, MAX_DESTINATION_HOTELS);
+          } else {
+            const selection = selectSingleCountryDestination(
+              activeSpots,
+              activeHotels,
+              prefs,
+              prompt,
+            );
+
+            if (selection.clarificationReply) {
+              return jsonResponse({
+                success: true,
+                is_travel_related: true,
+                reply: selection.clarificationReply,
+                itinerary: null,
+              });
+            }
+
+            availableSpots = selection.selectedSpots;
+            availableHotels = selection.selectedHotels;
+            destination = selection.selectedDestination || "Philippines";
+            enforcedDestination = selection.selectedDestination;
+            destinationSummary = `Selected destination: ${destination}`;
+          }
+        }
+
+        if (availableSpots.length === 0) {
+          return jsonResponse({
+            success: true,
+            is_travel_related: true,
+            reply: isCountryScope
+              ? "I can't suggest a destination right now. Please try again later."
+              : buildUnavailableDestinationReply(destination),
             itinerary: null,
           });
         }
 
         // PREPARE CONVERSATION HISTORY
-
         const recentHistory = history
           .slice(-MAX_HISTORY_MESSAGES)
-          .map((message: any) => ({
+          .map((message: RawRecord) => ({
             role: message.role === "assistant" ? "assistant" : "user",
-            content: String(
-              message.content ?? message.text ?? "",
-            ).slice(0, MAX_HISTORY_CHARS),
+            content: String(message.content ?? message.text ?? "").slice(
+              0,
+              MAX_HISTORY_CHARS,
+            ),
           }));
 
         const historyContext = recentHistory
           .map(
-            (message: any) =>
+            (message: { role: string; content: string }) =>
               `${message.role.toUpperCase()}: ${message.content}`,
           )
           .join("\n");
 
         let itineraryContext = "";
-
-        if (currentItinerary) {
+        if (currentItinerary && intent.useCurrentItinerary) {
           itineraryContext = JSON.stringify(currentItinerary);
-
-          if (
-            itineraryContext.length >
-              MAX_ITINERARY_CONTEXT_CHARS
-          ) {
+          if (itineraryContext.length > MAX_ITINERARY_CONTEXT_CHARS) {
             itineraryContext = itineraryContext.slice(
               0,
               MAX_ITINERARY_CONTEXT_CHARS,
@@ -373,13 +1674,12 @@ export default {
           }
         }
 
-        // SYSTEM INSTRUCTION
-
+        // SYSTEM INSTRUCTION (single call handles both travel-relevance check and itinerary generation)
         const systemInstruction = `
 You are a Philippine Travel Itinerary Assistant.
 
 YOUR ROLE:
-Help users plan trips within the Philippines using the supplied tourist spots and hotel database.
+Help users plan trips within the Philippines using the travel options listed below.
 
 TRAVEL-RELATED QUESTIONS:
 You may answer questions about:
@@ -406,29 +1706,32 @@ If the user asks something unrelated to Philippine travel planning, set:
 
 Reply politely that you can only assist with Philippine travel planning.
 
-DATABASE RULES:
-1. Use ONLY the tourist spots and hotels supplied in the database context.
+TRAVEL INFORMATION RULES:
+1. Use only the attractions and accommodations listed below.
 2. Never invent tourist spot names.
 3. Never invent hotel names.
 4. Never invent entrance fees or hotel prices.
 5. Never invent hotel amenities.
-6. Use the exact database IDs for tourist spots and hotels.
-7. Do not use a tourist spot that is not included in the supplied records.
-8. Do not use a hotel that is not included in the supplied records.
+6. Preserve the provided spot_id and hotel id values in the structured itinerary, but never mention identifiers in the user-facing reply.
+7. Do not discuss how travel options were selected in the user-facing reply.
+8. Do not recommend an attraction or accommodation that is not listed below.
 9. Respect opening hours, operating days, and closed days.
 10. If a price or schedule is unknown, use null.
 11. If there are no suitable hotels, set hotel to null.
 12. Never claim that a hotel or activity has been booked.
-13. Do not claim that a database record exists unless it is supplied in the context.
+13. The CURRENT USER MESSAGE is authoritative for the current request and destination. If it names a destination, do not reuse a different destination or itinerary from conversation history.
+14. Treat conversation history as background context only; never repeat an earlier error for a newly requested destination.
+15. Never mention data sources, software, APIs, internal processes, models, prompts, credentials, configuration, or identifiers in the user-facing reply.
+16. If asked how you work or where suggestions come from, politely redirect to your Philippine travel-planning capabilities without discussing implementation.
 
 ITINERARY RULES:
 1. Create a practical itinerary based on the user's requested number of days.
 2. Group nearby tourist spots when possible.
 3. Avoid unrealistic travel schedules.
 4. Include a time for each scheduled activity.
-5. Use exact tourist spot IDs.
-6. Use exact database names.
-7. Use database entrance fees for tourist spot costs.
+5. Use the corresponding spot_id values from the travel options above.
+6. Use names exactly as listed in the travel options above.
+7. Use the listed entrance fee values for tourist spot costs.
 8. Do not exceed the user's budget when reasonably possible.
 9. If the budget is insufficient, explain this in the reply.
 10. If the user is modifying an existing itinerary, preserve its existing details unless the user requests a change.
@@ -461,7 +1764,7 @@ When an itinerary is requested, use this structure:
     "budget_currency": "PHP",
     "hotel": {
       "id": 1,
-      "name": "Exact hotel name from database",
+      "name": "Hotel name from the travel options above",
       "estimated_price_per_night": 1000
     },
     "schedule": [
@@ -473,8 +1776,8 @@ When an itinerary is requested, use this structure:
             "time": "08:00 AM",
             "type": "attraction",
             "spot_id": 1,
-            "name": "Exact tourist spot name",
-            "description": "Maximum 12 words",
+            "name": "Place name from the travel options above",
+            "description": "Short description",
             "estimated_cost": 100
           }
         ]
@@ -491,15 +1794,14 @@ When an itinerary is requested, use this structure:
 }
 
 IMPORTANT:
-- The hotel object may be null if no suitable hotel exists.
-- The itinerary may be null when no itinerary is requested.
-- All IDs must come from the supplied database records.
-- Use null for unknown database prices.
+- The hotel object may be null if no suitable option fits the budget; never force a hotel recommendation.
+- The itinerary may be null when no itinerary is requested or when essential details (such as duration, budget, or travel preferences for an open-ended request) are missing—ask a concise clarification question instead of making arbitrary assumptions.
+- For country-level recommendations, select destinations based on the user's budget, trip duration, and preferences from the travel options below; do not imply these represent every destination in the Philippines.
+- All identifiers in the structured itinerary must match the travel options below. Never mention identifiers in the reply.
+- Use null for unknown prices.
 - estimated_budget and budget_breakdown are estimates, not confirmed expenses.
 - Do not output any property outside the required structure.
 `;
-
-        // PREPARE GEMINI CONTEXT
 
         const conversationContext = `
 CONVERSATION HISTORY:
@@ -508,10 +1810,15 @@ ${historyContext || "No previous conversation."}
 CURRENT ITINERARY:
 ${itineraryContext || "No existing itinerary."}
 
-AVAILABLE TOURIST SPOTS FROM DATABASE:
+${
+          destinationSummary
+            ? `DESTINATION SELECTED FOR THIS REQUEST:\n${destinationSummary}\n`
+            : ""
+        }
+PLACES TO VISIT FOR THIS REQUEST:
 ${JSON.stringify(availableSpots)}
 
-AVAILABLE HOTELS FROM DATABASE:
+PLACES TO STAY FOR THIS REQUEST:
 ${JSON.stringify(availableHotels)}
 
 CURRENT USER MESSAGE:
@@ -519,14 +1826,6 @@ ${prompt}
 
 Generate your response following the system instructions.
 `;
-
-        console.log(
-          `[${requestId}] Gemini context prepared. Characters: ${conversationContext.length}`,
-        );
-
-        // CALL GEMINI WITH RETRY AND FALLBACK
-
-        console.log(`[${requestId}] Sending request to Gemini`);
 
         const geminiPayload = {
           input: conversationContext,
@@ -541,46 +1840,38 @@ Generate your response following the system instructions.
           },
         };
 
-        const geminiResponse = await callGeminiWithRetry(
-          geminiPayload,
-          apiKey,
-        );
+        const { response: geminiResponse, model: answeredModel } =
+          await callGeminiWithRetry(requestId, geminiPayload, apiKey);
 
         console.log(
-          `[${requestId}] Gemini response received. Status: ${geminiResponse.status}`,
+          `[${requestId}] Gemini response received from model=${answeredModel}, status=${geminiResponse.status}`,
         );
 
-        const aiData = await geminiResponse.json() as GeminiInteractionResponse;
-
+        const aiData =
+          (await geminiResponse.json()) as GeminiInteractionResponse;
         const generatedText = getGeminiText(aiData);
 
-        console.log(
-          `[${requestId}] Gemini text received. Characters: ${generatedText.length}`,
-        );
-
         if (!generatedText) {
-          throw new Error("Gemini returned an empty response.");
+          throw new AppError(
+            500,
+            "I'm having trouble preparing your travel plan right now. Please try again shortly.",
+            "Gemini returned empty output_text/steps.",
+          );
         }
 
-        // PARSE GEMINI JSON
-
-        let result: any;
-
+        let result: GeminiItineraryOutput;
         try {
           result = parseGeminiJSON(generatedText);
         } catch (error) {
+          console.error(`[${requestId}] Gemini JSON parse error:`, error);
           console.error(
-            `[${requestId}] Gemini JSON parsing failed:`,
-            error,
+            `[${requestId}] Raw text:`,
+            generatedText.slice(0, 500),
           );
-
-          console.error(
-            `[${requestId}] Gemini raw response:`,
-            generatedText,
-          );
-
-          throw new Error(
-            "Gemini returned an invalid JSON response.",
+          throw new AppError(
+            500,
+            "I'm having trouble preparing your travel plan right now. Please try again shortly.",
+            error instanceof Error ? error.message : String(error),
           );
         }
 
@@ -590,35 +1881,38 @@ Generate your response following the system instructions.
           typeof result.is_travel_related !== "boolean" ||
           typeof result.reply !== "string"
         ) {
-          throw new Error(
-            "Gemini response does not follow the required structure.",
+          throw new AppError(
+            500,
+            "I'm having trouble preparing your travel plan right now. Please try again shortly.",
+            "Gemini JSON missing is_travel_related or reply.",
           );
         }
 
-        // HANDLE UNRELATED QUESTIONS
-
         if (!result.is_travel_related) {
-          return Response.json({
+          return jsonResponse({
             success: true,
             is_travel_related: false,
-            reply: result.reply,
+            reply: sanitizeUserFacingReply(
+              result.reply,
+              "I can help with Philippine travel planning, including destinations, stays, and itineraries tailored to your budget and interests.",
+            ),
             itinerary: null,
           });
         }
-
-        // HANDLE ORDINARY TRAVEL QUESTIONS
 
         if (!result.itinerary) {
-          return Response.json({
+          return jsonResponse({
             success: true,
             is_travel_related: true,
-            reply: result.reply,
+            reply: sanitizeUserFacingReply(
+              result.reply,
+              "I'd be happy to help plan a Philippine trip. Share your destination, trip length, budget, or the experiences you enjoy.",
+            ),
             itinerary: null,
           });
         }
 
-        // VALIDATE ITINERARY
-
+        // VALIDATE ITINERARY AGAINST SUPABASE DATA
         const itinerary = result.itinerary;
 
         const validHotel = availableHotels.find(
@@ -630,51 +1924,59 @@ Generate your response following the system instructions.
           ? {
             id: validHotel.id,
             name: validHotel.name,
-            estimated_price_per_night: getNumericValue(
-              validHotel.price_min,
-            ),
+            estimated_price_per_night: getNumericValue(validHotel.price_min),
           }
           : null;
 
         const validSpotIds = new Set(
-          availableSpots.map(
-            (spot: ItinerarySpot) => String(spot.id),
-          ),
+          availableSpots.map((spot: ItinerarySpot) => String(spot.id)),
         );
 
         const validatedSchedule = Array.isArray(itinerary.schedule)
-          ? itinerary.schedule.map((day: any) => ({
+          ? itinerary.schedule.map((
+            day: ScheduleDayInput,
+            dayIndex: number,
+          ) => ({
             day: day.day,
-            title: day.title,
+            title: sanitizeUserFacingReply(
+              day.title,
+              `Day ${day.day ?? dayIndex + 1}`,
+            ),
             items: Array.isArray(day.items)
               ? day.items
-                .filter((item: any) =>
-                  item.spot_id !== null &&
-                  item.spot_id !== undefined &&
-                  validSpotIds.has(String(item.spot_id))
+                .filter(
+                  (item: ScheduleItemInput) =>
+                    item.spot_id !== null &&
+                    item.spot_id !== undefined &&
+                    validSpotIds.has(String(item.spot_id)),
                 )
-                .map((item: any) => {
+                .map((item: ScheduleItemInput) => {
                   const databaseSpot = availableSpots.find(
                     (spot: ItinerarySpot) =>
                       String(spot.id) === String(item.spot_id),
                   );
 
-                  // TypeScript null check
                   if (!databaseSpot) {
-                    throw new Error(
-                      `Tourist spot ID ${item.spot_id} was not found in the database.`,
+                    throw new AppError(
+                      500,
+                      "I couldn't finish preparing your itinerary. Please try again shortly.",
+                      `Tourist spot ID ${item.spot_id} was not found in database results.`,
                     );
                   }
 
                   return {
-                    time: item.time ?? null,
-                    type: item.type ?? "attraction",
+                    time: sanitizeUserFacingReply(item.time, "") || null,
+                    type: sanitizeUserFacingReply(
+                      item.type,
+                      "attraction",
+                    ),
                     spot_id: databaseSpot.id,
                     name: databaseSpot.name,
-                    description: item.description ?? "",
-                    estimated_cost: getNumericValue(
-                      databaseSpot.entrance_fee,
+                    description: sanitizeUserFacingReply(
+                      item.description,
+                      sanitizeUserFacingReply(databaseSpot.description, ""),
                     ),
+                    estimated_cost: getNumericValue(databaseSpot.entrance_fee),
                   };
                 })
               : [],
@@ -682,53 +1984,80 @@ Generate your response following the system instructions.
           : [];
 
         const validatedItinerary = {
-          title: itinerary.title ?? "Philippine Travel Itinerary",
-          destination: itinerary.destination ?? destination,
-          days: itinerary.days ?? validatedSchedule.length,
-          estimated_budget: getNumericValue(
-            itinerary.estimated_budget,
+          title: sanitizeUserFacingReply(
+            itinerary.title,
+            `Trip to ${
+              enforcedDestination || destination || "the Philippines"
+            }`,
           ),
+          destination: enforcedDestination || itinerary.destination ||
+            destination,
+          days: itinerary.days ?? validatedSchedule.length,
+          estimated_budget: getNumericValue(itinerary.estimated_budget),
           budget_currency: "PHP",
           hotel: validatedHotel,
           schedule: validatedSchedule,
-          budget_breakdown: itinerary.budget_breakdown &&
-              typeof itinerary.budget_breakdown === "object"
-            ? itinerary.budget_breakdown
-            : {},
+          budget_breakdown: sanitizeBudgetBreakdown(
+            itinerary.budget_breakdown,
+          ),
         };
 
         console.log(
-          `[${requestId}] Itinerary validated successfully`,
+          `[${requestId}] Itinerary validated successfully using model=${answeredModel}`,
         );
 
-        return Response.json({
+        return jsonResponse({
           success: true,
           is_travel_related: true,
-          reply: result.reply,
+          reply: sanitizeUserFacingReply(
+            result.reply,
+            `Here's a ${validatedItinerary.days}-day itinerary for ${validatedItinerary.destination}.`,
+          ),
           itinerary: validatedItinerary,
         });
       } catch (error) {
-        console.error(
-          `[${requestId}] Function error:`,
-          error,
-        );
+        if (error instanceof AppError) {
+          console.error(
+            `[${requestId}] AppError (${error.status}): ${error.message}`,
+          );
+          const payload: Record<string, unknown> = {
+            success: false,
+            error: sanitizeUserFacingReply(
+              error.safeMessage,
+              "I'm having trouble responding right now. Please try again shortly.",
+            ),
+          };
+          if (error.retryAfterSeconds !== undefined) {
+            payload.retry_after_seconds = error.retryAfterSeconds;
+          }
+          const extraHeaders: Record<string, string> = error.retryAfterSeconds
+            ? { "Retry-After": String(error.retryAfterSeconds) }
+            : {};
+          return jsonResponse(payload, error.status, extraHeaders);
+        }
 
         const errorMessage = error instanceof Error
           ? error.message
           : String(error);
+        console.error(`[${requestId}] Unexpected error: ${errorMessage}`);
 
-        console.error(
-          `[${requestId}] Error details: ${errorMessage}`,
-        );
-
-        return Response.json(
-          {
-            error: "The AI service could not process your request.",
-            debug: errorMessage,
-          },
-          { status: 502 },
-        );
+        const payload: Record<string, unknown> = {
+          success: false,
+          error: "An unexpected error occurred. Please try again.",
+        };
+        return jsonResponse(payload, 500);
       }
     },
   ),
+};
+
+export {
+  buildDestinationOrFilter,
+  buildUnavailableDestinationReply,
+  getImmediateAssistantReply,
+  isSimpleGreeting,
+  resolveDestinationIntent,
+  resolveDestinationSpotScope,
+  sanitizeBudgetBreakdown,
+  sanitizeUserFacingReply,
 };

@@ -78,21 +78,17 @@ async function initializeExplore() {
 async function fetchExploreSpots() {
   if (window.sb) {
     try {
-      const { data, error } = await window.sb
-        .from("tourist_spots")
-        .select("*")
-        .eq("is_active", true)
-        .order("name", { ascending: true });
+      const data = await fetchAllActiveRows("tourist_spots", "*", "name");
 
-      if (!error && Array.isArray(data) && data.length > 0) {
+      if (data.length > 0) {
         exploreSpots = data;
         return;
       }
-      if (error) {
-        console.warn("Supabase tourist_spots fetch error, falling back to local dataset:", error);
-      }
     } catch (err) {
-      console.warn("Exception during Supabase fetch:", err);
+      console.warn(
+        "Supabase tourist_spots fetch error, falling back to local dataset:",
+        err,
+      );
     }
   }
 
@@ -112,6 +108,37 @@ async function fetchExploreSpots() {
       tag: d.spot.tag,
       pairIndex: index,
     }));
+  }
+}
+
+async function fetchAllActiveRows(table, columns, orderColumn) {
+  const pageSize = 1000;
+  const rows = [];
+  let pageStart = 0;
+
+  while (true) {
+    let query = window.sb
+      .from(table)
+      .select(columns)
+      .eq("is_active", true)
+      .order(orderColumn, { ascending: true });
+
+    if (orderColumn !== "id") {
+      query = query.order("id", { ascending: true });
+    }
+
+    const { data, error } = await query.range(
+      pageStart,
+      pageStart + pageSize - 1,
+    );
+
+    if (error) throw error;
+
+    const page = Array.isArray(data) ? data : [];
+    rows.push(...page);
+
+    if (page.length < pageSize) return rows;
+    pageStart += pageSize;
   }
 }
 
@@ -189,6 +216,13 @@ function renderSpotCard(spot) {
         : formatExplorePeso(spot.entrance_fee);
 
   const isFavorite = typeof favoritesStore !== "undefined" && favoritesStore.has(String(spot.id));
+  const hotelSearchParams = new URLSearchParams({
+    search: spot.city || spot.name || "",
+  });
+
+  if (spot.pairIndex === undefined && spot.id !== null && spot.id !== undefined) {
+    hotelSearchParams.set("spot_id", String(spot.id));
+  }
 
   return `
     <article class="explore-record-card">
@@ -229,7 +263,7 @@ function renderSpotCard(spot) {
         </div>
 
         <div class="explore-card-actions">
-          <a href="hotels.html?search=${encodeURIComponent(spot.city || spot.name)}" class="btn btn-secondary" style="flex:1; justify-content:center; text-decoration:none;">
+          <a href="hotels.html?${escapeExploreHtml(hotelSearchParams.toString())}" class="btn btn-secondary" style="flex:1; justify-content:center; text-decoration:none;">
             <i data-lucide="hotel"></i>
             Find Stays Nearby
           </a>
