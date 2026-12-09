@@ -786,6 +786,24 @@ function wait(ms) {
 
 // Turns any Edge Function / Gemini error into something safe to show in the chat.
 function friendlyAiError(status, details) {
+  let serverError = "";
+  if (details) {
+    try {
+      const parsed = JSON.parse(details);
+      if (parsed && typeof parsed.error === "string") {
+        serverError = parsed.error.trim();
+      }
+    } catch {
+      // Ignore non-JSON details.
+    }
+  }
+
+  if (status === 401) {
+    return "Your session has expired. Please sign in again.";
+  }
+  if (status === 400 && serverError) {
+    return serverError;
+  }
   if (status === 429) {
     return "The AI assistant is getting too many requests. Please wait a moment and try again.";
   }
@@ -795,7 +813,7 @@ function friendlyAiError(status, details) {
   ) {
     return "The AI assistant is very busy right now. Please try again in a few seconds.";
   }
-  return "Sorry, I couldn't process that request. Please try again.";
+  return serverError || "Sorry, I couldn't process that request. Please try again.";
 }
 
 // Calls the Edge Function, retrying temporary failures (502/503/504/429).

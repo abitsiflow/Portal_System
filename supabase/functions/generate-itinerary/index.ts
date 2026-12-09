@@ -317,6 +317,28 @@ function buildDestinationOrFilter(
   return clauses.join(",");
 }
 
+function buildLocationFallbackOrFilter(destination: string): string {
+  const parts = destination
+    .split(",")
+    .map(cleanDestination)
+    .filter((part) => part.length >= 2);
+  const tokens = new Set<string>(parts);
+  const fullClean = cleanDestination(destination);
+  if (fullClean.length >= 2) tokens.add(fullClean);
+
+  const clauses: string[] = [];
+  for (const token of tokens) {
+    const safe = token.replace(/[,%()*"]/g, "").trim();
+    if (!safe) continue;
+    clauses.push(
+      `city.ilike.%${safe}%`,
+      `province.ilike.%${safe}%`,
+      `location.ilike.%${safe}%`,
+    );
+  }
+  return clauses.join(",");
+}
+
 function buildHotelDestinationOrFilter(
   destinations: ItinerarySpot[],
 ): string {
@@ -1202,11 +1224,12 @@ async function callGeminiWithRetry(
           signal: controller.signal,
         });
       } catch (error) {
+        const isTimeout = error instanceof Error && error.name === "AbortError";
         lastStatus = 503;
         lastDebugError = error instanceof Error ? error.message : String(error);
 
         console.error(
-          `[${requestId}] Gemini network/timeout error (${model}): ${lastDebugError}`,
+          `[${requestId}] ${isTimeout ? "[GEMINI_TIMEOUT]" : "[GEMINI_API_UNAVAILABLE]"} (${model}): ${lastDebugError}`,
         );
 
         if (attempt < MAX_ATTEMPTS_PER_MODEL - 1) {
@@ -1229,7 +1252,9 @@ async function callGeminiWithRetry(
       lastStatus = response.status;
       lastDebugError =
         `Gemini ${model} returned ${response.status}: ${errorText}`;
-      console.error(`[${requestId}] ${lastDebugError}`);
+      console.error(
+        `[${requestId}] ${response.status === 429 ? "[GEMINI_RATE_LIMITED]" : "[GEMINI_API_UNAVAILABLE]"} ${lastDebugError}`,
+      );
 
       // Do NOT retry 429 on the same model; read retry delay and try next fallback model.
       if (response.status === 429) {
@@ -1446,17 +1471,52 @@ export default {
             variants,
             intent.destination,
           );
-          const destinationCandidates = locationFilter
+          let destinationCandidates = locationFilter
             ? await fetchDestinationSpotsPaged<ItinerarySpot>(
               supabase,
               spotSelect,
               locationFilter,
             )
             : [];
-          const destinationScope = resolveDestinationSpotScope(
+          let destinationScope = resolveDestinationSpotScope(
             destinationCandidates,
             intent.destination,
           );
+
+          // Fallback for streets/districts (e.g. "Kamias Road, Diliman") or partial city names (e.g. "Baguio" -> "Baguio City").
+          if (destinationCandidates.length === 0) {
+            const fallbackFilter = buildLocationFallbackOrFilter(
+              intent.destination,
+            );
+            if (fallbackFilter) {
+              destinationCandidates =
+                await fetchDestinationSpotsPaged<ItinerarySpot>(
+                  supabase,
+                  spotSelect,
+                  fallbackFilter,
+                );
+              destinationScope = resolveDestinationSpotScope(
+                destinationCandidates,
+                intent.destination,
+              );
+
+              if (!destinationScope && destinationCandidates.length > 0) {
+                const groups = groupSpotsByDestination(destinationCandidates);
+                if (groups.size === 1) {
+                  const [groupName, groupSpots] = Array.from(groups.entries())[0];
+                  destinationScope = {
+                    name: groupName,
+                    field: "city",
+                    spots: groupSpots,
+                    normalizedName: normalizeDestinationForMatch(groupName),
+                  };
+                } else if (groups.size > 1) {
+                  destinationScope = "ambiguous";
+                }
+              }
+            }
+          }
+
           if (destinationScope === "ambiguous") {
             return jsonResponse({
               success: true,
@@ -1635,6 +1695,9 @@ export default {
         }
 
         if (availableSpots.length === 0) {
+          console.warn(
+            `[${requestId}] [NO_SPOTS_FOUND] Mode=${intent.mode}, Destination=${destination || "Philippines"}`,
+          );
           return jsonResponse({
             success: true,
             is_travel_related: true,
@@ -1863,7 +1926,10 @@ Generate your response following the system instructions.
         try {
           result = parseGeminiJSON(generatedText);
         } catch (error) {
-          console.error(`[${requestId}] Gemini JSON parse error:`, error);
+          console.error(
+            `[${requestId}] [GEMINI_INVALID_JSON]`,
+            error,
+          );
           console.error(
             `[${requestId}] Raw text:`,
             generatedText.slice(0, 500),
@@ -1881,6 +1947,9 @@ Generate your response following the system instructions.
           typeof result.is_travel_related !== "boolean" ||
           typeof result.reply !== "string"
         ) {
+          console.error(
+            `[${requestId}] [GEMINI_INVALID_SCHEMA] Missing is_travel_related or reply`,
+          );
           throw new AppError(
             500,
             "I'm having trouble preparing your travel plan right now. Please try again shortly.",
