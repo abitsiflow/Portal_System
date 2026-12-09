@@ -374,7 +374,7 @@ function renderDestinationCard(item, index) {
 
         <div class="dest-card-actions">
           <button type="button" class="btn btn-secondary" onclick="openDetailModal(${index})">Details</button>
-          <button type="button" class="btn btn-primary" onclick="openBookingModal(${index}, 'hotel_only')">Book Stay &amp; Pass</button>
+          <button type="button" class="btn btn-primary" onclick="openBookingModal(${index}, 'hotel_only')">Book Stay</button>
         </div>
       </div>
     </article>`;

@@ -80,16 +80,6 @@ const MODALS_HTML = `
 
                 <span> Reserve rooms and hotel accommodations. </span>
               </div>
-
-              <div
-                class="package-choice"
-                data-package="spot_only"
-                onclick="selectBookingPackage('spot_only')"
-              >
-                <strong>Attraction Pass Only</strong>
-
-                <span> Reserve an attraction entry pass only. </span>
-              </div>
             </div>
           </div>
 
@@ -552,9 +542,6 @@ const MODALS_HTML = `
                 style="margin-top: 6px; line-height: 1.5"
               >
                 Description
-              </p>
-              <p class="small">
-                <b>Entrance Fee:</b> <span id="detailSpotFee"></span>
               </p>
               <p class="small">
                 <b>Hours:</b> <span id="detailSpotHours"></span>
@@ -1297,10 +1284,6 @@ function openDetailModal(index) {
   set("detailModalTitle", `${item.spot.name} + ${item.hotel.name}`);
   set("detailSpotName", item.spot.name);
   set("detailSpotDesc", item.spot.desc);
-  set(
-    "detailSpotFee",
-    item.spot.fee > 0 ? `₱${item.spot.fee}` : "Free Admission",
-  );
   set("detailSpotHours", item.spot.hours);
   set("detailHotelName", item.hotel.name);
   set("detailHotelDesc", item.hotel.desc);

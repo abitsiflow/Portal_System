@@ -24,15 +24,27 @@
           <div class="section-head">
             <div>
               <h2>My QR Passes</h2>
-              <p>Your hotel reservation check-in reference.</p>
+              <p>Your hotel and event reservation check-in passes.</p>
             </div>
           </div>
 
-          <div id="qrContent">
-            <div class="form-panel">
-              <p>Loading your reservation QR pass...</p>
+          <section class="qr-section" aria-labelledby="hotelPassesHeading">
+            <h3 id="hotelPassesHeading" class="qr-section-title">Hotel Passes</h3>
+            <div id="qrContent">
+              <div class="form-panel">
+                <p>Loading your hotel reservation QR pass...</p>
+              </div>
             </div>
-          </div>
+          </section>
+
+          <section class="qr-section" aria-labelledby="attractionPassesHeading">
+            <h3 id="attractionPassesHeading" class="qr-section-title">Event Passes</h3>
+            <div id="attractionQrContent">
+              <div class="form-panel">
+                <p>Loading your event QR passes...</p>
+              </div>
+            </div>
+          </section>
         </main>
       </div>
     </div>

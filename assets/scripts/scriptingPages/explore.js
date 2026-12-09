@@ -9,17 +9,18 @@ document.addEventListener("DOMContentLoaded", initializeExplore);
 let exploreSpots = [];
 
 const exploreCategoryLabels = {
-  heritage: "Heritage & History",
-  beaches: "Beaches & Islands",
-  mountain: "Mountain Escapes",
-  urban: "Urban & Culture",
-  nature: "Nature & Wonders",
+  "Historical Site": "Historical Site",
+  "Tourist Spot": "Tourist Spot",
+  "Park & Nature": "Park & Nature",
+  "Museum & Gallery": "Museum & Gallery",
 };
 
 async function initializeExplore() {
   const grid = document.getElementById("exploreCardsGrid");
   const searchInput = document.getElementById("exploreSearchInput");
   const categoryFilter = document.getElementById("categoryFilter");
+  const locationFilter = document.getElementById("locationFilter");
+  const sortFilter = document.getElementById("sortFilter");
   const clearButton = document.getElementById("clearFiltersBtn");
   const pillsContainer = document.getElementById("explorePills");
 
@@ -45,6 +46,14 @@ async function initializeExplore() {
       updateActivePill(categoryFilter.value);
       renderExploreSpots();
     });
+  }
+
+  if (locationFilter) {
+    locationFilter.addEventListener("change", renderExploreSpots);
+  }
+
+  if (sortFilter) {
+    sortFilter.addEventListener("change", renderExploreSpots);
   }
 
   if (clearButton) {
@@ -146,20 +155,42 @@ async function fetchAllActiveRows(table, columns, orderColumn) {
    RENDER TOURIST SPOT CARDS
 ========================================================= */
 
+function parseCapacity(value) {
+  if (value === null || value === undefined) return 0;
+  const cleaned = String(value).replace(/[^0-9.]/g, "");
+  return Number(cleaned) || 0;
+}
+
 function renderExploreSpots() {
   const grid = document.getElementById("exploreCardsGrid");
   const searchInput = document.getElementById("exploreSearchInput");
   const categoryFilter = document.getElementById("categoryFilter");
+  const locationFilter = document.getElementById("locationFilter");
+  const sortFilter = document.getElementById("sortFilter");
 
   if (!grid) return;
 
   const searchTerm = (searchInput?.value || "").trim().toLowerCase();
   const selectedCategory = categoryFilter?.value || "all";
+  const selectedLocation = locationFilter?.value || "all";
+  const selectedSort = sortFilter?.value || "name-asc";
 
   const filteredSpots = exploreSpots.filter((spot) => {
     const matchesCategory =
       selectedCategory === "all" ||
-      spot.category?.toLowerCase() === selectedCategory.toLowerCase();
+      spot.category?.trim().toLowerCase() === selectedCategory.toLowerCase();
+
+    const spotLocationText = [spot.city, spot.location, spot.province]
+      .filter(Boolean)
+      .join(" ")
+      .toLowerCase();
+
+    const matchesLocation =
+      selectedLocation === "all" ||
+      (selectedLocation.toLowerCase() === "manila"
+        ? /\bmanila\b/i.test(spot.city || "") ||
+          (/\bmanila\b/i.test(spotLocationText) && !/quezon city/i.test(spotLocationText))
+        : spotLocationText.includes(selectedLocation.toLowerCase()));
 
     const searchableText = [
       spot.name,
@@ -176,7 +207,20 @@ function renderExploreSpots() {
 
     const matchesSearch = !searchTerm || searchableText.includes(searchTerm);
 
-    return matchesCategory && matchesSearch;
+    return matchesCategory && matchesLocation && matchesSearch;
+  });
+
+  filteredSpots.sort((a, b) => {
+    if (selectedSort === "newest") {
+      const dateA = a.created_at ? new Date(a.created_at).getTime() : 0;
+      const dateB = b.created_at ? new Date(b.created_at).getTime() : 0;
+      if (dateB !== dateA) return dateB - dateA;
+      return Number(b.id || 0) - Number(a.id || 0);
+    }
+    if (selectedSort === "capacity-desc") {
+      return parseCapacity(b.capacity_per_slot) - parseCapacity(a.capacity_per_slot);
+    }
+    return String(a.name || "").localeCompare(String(b.name || ""));
   });
 
   if (!filteredSpots.length) {
@@ -206,14 +250,10 @@ function renderSpotCard(spot) {
     exploreCategoryLabels[spot.category] || spot.category || "Attraction";
 
   const image = safeImageUrl(spot.image_url);
-  const location = [spot.city, spot.province].filter(Boolean).join(", ") || spot.location || "Philippines";
-
-  const entranceFee =
-    spot.entrance_fee === null || spot.entrance_fee === undefined
-      ? "Free Admission"
-      : Number(spot.entrance_fee) === 0
-        ? "Free Admission"
-        : formatExplorePeso(spot.entrance_fee);
+  const locationParts = [spot.city, spot.province].filter(
+    (part) => part && part.trim().toLowerCase() !== "unknown",
+  );
+  const location = locationParts.join(", ") || spot.location || "Philippines";
 
   const isFavorite = typeof favoritesStore !== "undefined" && favoritesStore.has(String(spot.id));
   const hotelSearchParams = new URLSearchParams({
@@ -250,17 +290,6 @@ function renderSpotCard(spot) {
         <p class="explore-description">
           ${escapeExploreHtml(spot.description || "Explore this iconic Philippine travel destination.")}
         </p>
-
-        <div class="explore-spot-details">
-          <div>
-            <span>Entrance Fee</span>
-            <strong>${escapeExploreHtml(entranceFee)}</strong>
-          </div>
-          <div>
-            <span>Opening Hours</span>
-            <strong>${escapeExploreHtml(spot.opening_hours || "Open Daily")}</strong>
-          </div>
-        </div>
 
         <div class="explore-card-actions">
           <a href="hotels.html?${escapeExploreHtml(hotelSearchParams.toString())}" class="btn btn-secondary" style="flex:1; justify-content:center; text-decoration:none;">
@@ -307,9 +336,13 @@ function updatePillCounts() {
 function clearExploreFilters() {
   const searchInput = document.getElementById("exploreSearchInput");
   const categoryFilter = document.getElementById("categoryFilter");
+  const locationFilter = document.getElementById("locationFilter");
+  const sortFilter = document.getElementById("sortFilter");
 
   if (searchInput) searchInput.value = "";
   if (categoryFilter) categoryFilter.value = "all";
+  if (locationFilter) locationFilter.value = "all";
+  if (sortFilter) sortFilter.value = "name-asc";
 
   updateActivePill("all");
   renderExploreSpots();
@@ -356,8 +389,12 @@ function attachImageFallbacks() {
 
 function safeImageUrl(url) {
   if (typeof url !== "string" || !url.trim()) return "";
+  const trimmed = url.trim();
+  if (/^data:image\/(png|jpe?g|webp|gif|avif|svg\+xml);base64,/i.test(trimmed)) {
+    return trimmed;
+  }
   try {
-    const parsedUrl = new URL(url);
+    const parsedUrl = new URL(trimmed);
     if (!["http:", "https:"].includes(parsedUrl.protocol)) {
       return "";
     }

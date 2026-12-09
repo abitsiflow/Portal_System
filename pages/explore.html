@@ -49,11 +49,28 @@
                 <label for="categoryFilter">Category</label>
                 <select id="categoryFilter">
                   <option value="all">All Categories</option>
-                  <option value="heritage">Heritage &amp; History</option>
-                  <option value="beaches">Beaches &amp; Islands</option>
-                  <option value="mountain">Mountain Escapes</option>
-                  <option value="urban">Urban &amp; Culture</option>
-                  <option value="nature">Nature &amp; Wonders</option>
+                  <option value="Historical Site">Historical Site</option>
+                  <option value="Tourist Spot">Tourist Spot</option>
+                  <option value="Park & Nature">Park &amp; Nature</option>
+                  <option value="Museum & Gallery">Museum &amp; Gallery</option>
+                </select>
+              </div>
+
+              <div class="explore-field">
+                <label for="locationFilter">Location</label>
+                <select id="locationFilter">
+                  <option value="all">All Locations</option>
+                  <option value="Manila">Manila</option>
+                  <option value="Quezon City">Quezon City</option>
+                </select>
+              </div>
+
+              <div class="explore-field">
+                <label for="sortFilter">Sort By</label>
+                <select id="sortFilter">
+                  <option value="name-asc">Name (A-Z)</option>
+                  <option value="newest">Newest First</option>
+                  <option value="capacity-desc">Capacity (High-Low)</option>
                 </select>
               </div>
 
@@ -74,20 +91,33 @@
               <button type="button" class="type-pill active" data-filter="all">
                 All
               </button>
-              <button type="button" class="type-pill" data-filter="heritage">
-                Heritage &amp; History
+              <button
+                type="button"
+                class="type-pill"
+                data-filter="Historical Site"
+              >
+                Historical Site
               </button>
-              <button type="button" class="type-pill" data-filter="beaches">
-                Beaches &amp; Islands
+              <button
+                type="button"
+                class="type-pill"
+                data-filter="Tourist Spot"
+              >
+                Tourist Spot
               </button>
-              <button type="button" class="type-pill" data-filter="mountain">
-                Mountain Escapes
+              <button
+                type="button"
+                class="type-pill"
+                data-filter="Park & Nature"
+              >
+                Park &amp; Nature
               </button>
-              <button type="button" class="type-pill" data-filter="urban">
-                Urban &amp; Culture
-              </button>
-              <button type="button" class="type-pill" data-filter="nature">
-                Nature &amp; Wonders
+              <button
+                type="button"
+                class="type-pill"
+                data-filter="Museum & Gallery"
+              >
+                Museum &amp; Gallery
               </button>
             </div>
           </div>

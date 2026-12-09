@@ -28,6 +28,37 @@
 
 .pass-ticket-footer small { color: var(--muted); }
 
+.qr-section {
+  margin-bottom: 32px;
+}
+
+.qr-section:last-child {
+  margin-bottom: 0;
+}
+
+.qr-section-title {
+  margin: 0 0 14px;
+  font-size: 18px;
+  color: var(--navy);
+}
+
+.pass-qr-pending {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  min-height: 180px;
+  padding: 20px;
+  text-align: center;
+  color: var(--muted);
+}
+
+.pass-status-pill.is-pending {
+  background: rgba(245, 158, 11, 0.16);
+  color: #b45309;
+}
+
 .pass-qr-area small { margin-top: 6px; color: var(--muted); text-align: center; }
 
 @media (max-width: 640px) {
