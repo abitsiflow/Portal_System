@@ -255,6 +255,10 @@ function renderSpotCard(spot) {
   );
   const location = locationParts.join(", ") || spot.location || "Philippines";
 
+  // Fallback (offline) spots have no real Supabase id, so they can't be booked
+  const canBook =
+    spot.pairIndex === undefined && spot.id !== null && spot.id !== undefined;
+
   const isFavorite = typeof favoritesStore !== "undefined" && favoritesStore.has(String(spot.id));
   const hotelSearchParams = new URLSearchParams({
     search: spot.city || spot.name || "",
@@ -292,6 +296,15 @@ function renderSpotCard(spot) {
         </p>
 
         <div class="explore-card-actions">
+          <button
+            type="button"
+            class="btn btn-primary"
+            style="flex:1; justify-content:center;"
+            ${canBook ? `onclick="openSpotReservationModal('${escapeExploreHtml(String(spot.id))}')"` : "disabled title=\"Booking is unavailable while offline\""}
+          >
+            <i data-lucide="ticket"></i>
+            Book Now
+          </button>
           <a href="hotels.html?${escapeExploreHtml(hotelSearchParams.toString())}" class="btn btn-secondary" style="flex:1; justify-content:center; text-decoration:none;">
             <i data-lucide="hotel"></i>
             Find Stays Nearby
