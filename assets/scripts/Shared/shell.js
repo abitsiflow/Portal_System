@@ -71,7 +71,7 @@ function buildSidebarHtml(activePage) {
       <a href="${item.href}" class="nav-item-btn ${item.page === activePage ? "active" : ""}" data-screen="${item.page}" title="${item.label}">
         <i data-lucide="${item.icon}"></i>
         <span class="nav-item-label">${item.label}</span>
-        ${item.badge ? `<span class="nav-item-badge" id="favCountBadge">${favoritesStore.size}</span>` : ""}
+        ${item.badge ? `<span class="nav-item-badge${favoritesStore.size === 0 ? " is-empty" : ""}" id="favCountBadge">${favoritesStore.size}</span>` : ""}
       </a>`,
   ).join("");
 
@@ -324,7 +324,9 @@ function showToast(msg) {
 
 function updateFavoritesCount() {
   const badge = document.getElementById("favCountBadge");
-  if (badge) badge.textContent = favoritesStore.size;
+  if (!badge) return;
+  badge.textContent = favoritesStore.size;
+  badge.classList.toggle("is-empty", favoritesStore.size === 0);
 }
 
 function toggleFavorite(id, btn) {

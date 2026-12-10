@@ -5,11 +5,10 @@
  * Steps inside ONE modal:
  *   1) Form    -> visit date, number of visitors, primary guest (logged-in user),
  *                 summary: subtotal, VAT 12%, total, 15% downpayment, remaining balance
- *   2) Payment -> pay the 15% downpayment (QR is NOT available yet)
+ *   2) Payment -> a 15-minute QR Ph simulation modal
  *   3) QR pass -> shown only after the downpayment is paid
  *
- * Needs: window.sb (Supabase client), destinationsData (dashboard script),
- *        and the SQL RPCs in tourist-spot-reservation.sql.
+ * Needs: window.sb (Supabase client) and the SQL RPCs in supabase/migrations.
  * Load AFTER modals.js:
  *   <script src="../assets/scripts/Shared/spot-reservation.js"></script>
  *
@@ -22,6 +21,7 @@
   const VAT_RATE = 0.12;
   const DOWNPAYMENT_RATE = 0.15;
   const PAYMENT_METHODS = [
+    "QR Ph",
     "GCash",
     "Maya",
     "Credit/Debit Card",
@@ -36,6 +36,8 @@
     guestName: "",
     guestEmail: "",
     reservation: null, // last row returned by the RPCs
+    paymentTimer: null,
+    paymentProcessing: false,
   };
 
   /* ---------- tiny helpers ---------- */
@@ -152,56 +154,12 @@
         </div>
       </form>
 
-      <!-- STEP 2: DOWNPAYMENT -->
-      <form id="spotStepPay" class="booking-modal-body hidden" onsubmit="submitSpotPayment(event)">
-        <div style="background: var(--bg-app); border: 1px solid var(--line); border-radius: var(--radius-md); padding: 14px 18px;">
-          <strong id="spotPayName" style="color: var(--navy); font-size: 16px">Attraction</strong>
-          <span style="color: var(--muted); font-size: 13px; display: block">
-            Reference: <b id="spotPayRef">TS-XXXX</b>
-          </span>
-          <span style="color: var(--muted); font-size: 13px; display: block">
-            Visit date: <b id="spotPayDate"></b> &middot; <b id="spotPayVisitors"></b>
-          </span>
-        </div>
-
-        <div class="booking-summary-box">
-          <div class="summary-row"><span>Total Amount:</span><span id="spotPayTotal">\u20B10.00</span></div>
-          <div class="summary-row total">
-            <span>Downpayment Due (15%):</span>
-            <span id="spotPayDown" style="color: var(--teal)">\u20B10.00</span>
-          </div>
-          <div class="summary-row"><span>Balance on Visit:</span><span id="spotPayRemaining">\u20B10.00</span></div>
-        </div>
-
-        <div class="booking-form-grid">
-          <div class="explore-field">
-            <label for="spotPayMethod">Payment Method</label>
-            <select id="spotPayMethod" required>
-              ${PAYMENT_METHODS.map((m) => `<option value="${m}">${m}</option>`).join("")}
-            </select>
-          </div>
-          <div class="explore-field">
-            <label for="spotPayReference">Payment Reference No.</label>
-            <input type="text" id="spotPayReference" placeholder="Enter your payment reference" minlength="6" required />
-          </div>
-        </div>
-
-        <small style="color: var(--muted)">
-          Your reservation is saved as <b>pending</b>. Pay the downpayment to receive your QR pass.
-        </small>
-
-        <div style="display: flex; justify-content: flex-end; gap: 12px; margin-top: 8px">
-          <button type="button" class="btn btn-secondary" onclick="closeSpotReservationModal()">Pay Later</button>
-          <button type="submit" class="btn btn-primary" id="spotPayBtn">Pay Downpayment</button>
-        </div>
-      </form>
-
       <!-- STEP 3: QR PASS (only after downpayment is paid) -->
       <div id="spotStepQr" class="booking-modal-body hidden">
         <div class="pass-ticket-card" style="max-width: 420px; margin: 0 auto;">
           <div class="pass-ticket-header attraction-theme">
             <strong>Attraction Entry Pass</strong>
-            <span class="pass-status-pill">DOWNPAYMENT PAID</span>
+            <span class="pass-status-pill" id="spotQrStatus">DOWNPAYMENT PAID</span>
           </div>
           <div class="pass-qr-area">
             <img id="spotQrImg" class="pass-qr-img" src="" alt="Attraction reservation QR code" width="220" height="220" />
@@ -222,7 +180,6 @@
         </div>
 
         <div style="display: flex; justify-content: flex-end; gap: 10px; margin-top: 12px; padding-top: 16px; border-top: 1px solid var(--line)">
-          <button type="button" class="btn btn-secondary" onclick="window.print()">Print Pass</button>
           <button type="button" class="btn btn-primary" onclick="closeSpotReservationModal()">Done</button>
         </div>
       </div>
@@ -242,7 +199,7 @@
   }
 
   function showStep(step) {
-    ["Form", "Pay", "Qr"].forEach((s) =>
+    ["Form", "Qr"].forEach((s) =>
       $("spotStep" + s).classList.toggle("hidden", s !== step),
     );
 
@@ -251,7 +208,6 @@
         "Attraction Reservation",
         `Reserve Visit \u00B7 ${state.spotName}`,
       ],
-      Pay: ["Step 2 \u00B7 Downpayment", "Pay Your Downpayment"],
       Qr: ["Reservation Confirmed", "Your Attraction QR Pass"],
     };
     $("spotModalEyebrow").textContent = titles[step][0];
@@ -291,7 +247,7 @@
   }
 
   /* ---------- open: new reservation ---------- */
-  // spotId = tourist_spots.id (works on any page; the spot is fetched from Supabase)
+  // spotId = catalog.id (works on any page; the destination is fetched from Supabase)
   async function openSpotReservationModal(spotId) {
     if (!window.sb) {
       toast("Supabase connection is not initialized.");
@@ -299,10 +255,10 @@
     }
 
     const { data: spot, error } = await window.sb
-      .from("tourist_spots")
-      .select("id,name,location,city,province,entrance_fee")
+      .from("catalog")
+      .select("id,title,location,price,status")
       .eq("id", spotId)
-      .eq("is_active", true)
+      .eq("status", "active")
       .maybeSingle();
 
     if (error || !spot) {
@@ -314,12 +270,14 @@
     ensureModal();
 
     state.spotId = spot.id;
-    state.spotName = spot.name;
-    state.location =
-      [spot.city, spot.province].filter(Boolean).join(", ") ||
-      spot.location ||
-      "";
-    state.fee = Number(spot.entrance_fee) || 0;
+    state.spotName = spot.title;
+    state.location = spot.location || "";
+    state.fee = Number(spot.price);
+    state.paymentProcessing = false;
+    if (!Number.isFinite(state.fee) || state.fee < 0) {
+      toast("This destination does not have a valid booking price.");
+      return;
+    }
     state.reservation = null;
 
     $("spotInfoName").textContent = state.spotName;
@@ -352,7 +310,7 @@
     const vat = round2(subtotal * VAT_RATE);
     const total = round2(subtotal + vat);
     const down = round2(total * DOWNPAYMENT_RATE);
-    const remaining = round2(total - down);
+    const remaining = round2(total * 0.85);
 
     $("spotSumVisitors").textContent =
       `${visitors} Visitor${visitors === 1 ? "" : "s"} \u00D7 ${peso(state.fee)}`;
@@ -367,13 +325,13 @@
     const isFree = state.fee <= 0;
     $("spotConfirmBtn").textContent = isFree
       ? "Confirm Free Reservation"
-      : "Reserve & Proceed to Payment";
+      : "Confirm Reservation";
     $("spotSumNote").textContent = isFree
       ? "This attraction has free entrance. No downpayment is needed; your QR pass is issued right away."
       : "A 15% downpayment is required. Your QR pass will be issued only after the downpayment is paid.";
   }
 
-  /* ---------- step 1 submit: create the reservation (status = pending) ---------- */
+  /* ---------- step 1 submit: create the reservation (status = pending_payment) ---------- */
   async function submitSpotReservation(event) {
     event.preventDefault();
 
@@ -401,11 +359,13 @@
 
     try {
       const { data, error } = await window.sb.rpc(
-        "create_tourist_spot_reservation",
+        "create_catalog_reservation",
         {
-          p_tourist_spot_id: state.spotId,
+          p_catalog_id: state.spotId,
           p_visit_date: visitDate,
           p_visitors: visitors,
+          p_visitor_name: $("spotGuestName").value.trim(),
+          p_visitor_email: $("spotGuestEmail").value.trim(),
         },
       );
 
@@ -416,11 +376,13 @@
         );
       }
 
+      state.guestName = $("spotGuestName").value.trim();
+      state.guestEmail = $("spotGuestEmail").value.trim();
       state.reservation = data;
       notifyChanged();
 
       if (data.reservation_qr_code) {
-        showQrStep(); // free entrance: nothing to pay
+        showQrStep();
       } else {
         showPaymentStep();
       }
@@ -435,79 +397,182 @@
     }
   }
 
-  /* ---------- step 2: downpayment ---------- */
+  /* ---------- step 2: 15-minute QR Ph payment ---------- */
   function visitorsOf(row) {
-    return (
-      Number(row.regular_visitors || 0) +
-      Number(row.student_visitors || 0) +
-      Number(row.pwd_visitors || 0)
-    );
+    return Number(row.visitors || 0);
   }
 
   function showPaymentStep() {
     const r = state.reservation;
-
-    $("spotPayName").textContent = state.spotName;
-    $("spotPayRef").textContent = r.booking_reference;
-    $("spotPayDate").textContent = longDate(r.visit_date);
-    const n = visitorsOf(r);
-    $("spotPayVisitors").textContent = `${n} Visitor${n === 1 ? "" : "s"}`;
-    $("spotPayTotal").textContent = peso(r.total_amount);
-    $("spotPayDown").textContent = peso(r.downpayment_amount);
-    $("spotPayRemaining").textContent = peso(r.remaining_balance);
-    $("spotPayReference").value = "";
-    $("spotPayMethod").selectedIndex = 0;
-
-    showStep("Pay");
+    closeSpotReservationModal();
+    openCatalogPaymentModal(r);
   }
 
-  async function submitSpotPayment(event) {
-    event.preventDefault();
+  function openCatalogPaymentModal(reservation) {
+    if (state.paymentTimer) clearInterval(state.paymentTimer);
+    document.getElementById("spotPaymentModal")?.remove();
+    const overlay = document.createElement("div");
+    overlay.id = "spotPaymentModal";
+    overlay.setAttribute("role", "dialog");
+    overlay.setAttribute("aria-modal", "true");
+    overlay.setAttribute("aria-labelledby", "spotPaymentTitle");
+    overlay.style.cssText =
+      "position:fixed;inset:0;z-index:2100;background:rgba(13,43,56,.7);display:flex;align-items:center;justify-content:center;padding:16px;";
+    overlay.innerHTML = `
+      <div style="background:#fff;width:100%;max-width:420px;max-height:calc(100dvh - 32px);overflow:auto;border-radius:20px;padding:28px;text-align:center;color:#0f172a;box-shadow:0 20px 60px rgba(0,0,0,.2);">
+        <h3 id="spotPaymentTitle" style="margin:0 0 4px;font-family:Fraunces,serif;color:#0d2b38;">Pay Downpayment</h3>
+        <p style="margin:0 0 16px;font-size:13px;color:#64748b;">Scan the QR Ph code to confirm your reservation.</p>
+        <img id="spotPaymentQr" alt="QR Ph payment code" width="180" height="180" style="width:180px;height:180px;object-fit:contain;margin:0 auto 12px;display:block;">
+        <div class="explore-field" style="text-align:left;margin-bottom:12px;">
+          <label for="spotPaymentMethod">Simulated payment method</label>
+          <select id="spotPaymentMethod">
+            ${PAYMENT_METHODS.map((method) => `<option value="${method}">${method}</option>`).join("")}
+          </select>
+        </div>
+        <div style="font-size:22px;font-weight:700;color:#0f766e;" id="spotPaymentAmount"></div>
+        <div style="font-size:12px;color:#64748b;margin:4px 0;">Payment reference: <strong id="spotPaymentReference"></strong></div>
+        <div style="font-size:13px;margin:8px 0 16px;">Time left: <strong id="spotPaymentTimer">15:00</strong></div>
+        <button type="button" id="spotPaymentConfirm" class="btn btn-primary" style="width:100%;margin-bottom:8px;">Simulate successful payment</button>
+        <button type="button" id="spotPaymentCancel" class="btn btn-secondary" style="width:100%;">Cancel reservation</button>
+      </div>`;
+    document.body.appendChild(overlay);
+    document.body.style.overflow = "hidden";
 
-    if (!state.reservation) return;
+    const paymentAmount = Number(reservation.downpayment_amount);
+    $("spotPaymentAmount").textContent = peso(paymentAmount);
+    $("spotPaymentReference").textContent = reservation.booking_reference;
+    $("spotPaymentQr").src = qrUrl(
+      `QRPH|REF:${reservation.booking_reference}|AMOUNT:${paymentAmount.toFixed(2)}`,
+    );
 
-    const method = $("spotPayMethod").value;
-    const reference = $("spotPayReference").value.trim();
+    const timerElement = $("spotPaymentTimer");
+    const payButton = $("spotPaymentConfirm");
+    const cancelButton = $("spotPaymentCancel");
+    const expiresAt = reservation.expires_at
+      ? new Date(reservation.expires_at).getTime()
+      : Date.now() + 15 * 60 * 1000;
+    let remaining = Math.max(0, Math.ceil((expiresAt - Date.now()) / 1000));
+    let finished = false;
 
-    if (reference.length < 6) {
-      toast("Enter a valid payment reference number.");
-      return;
-    }
+    const updateTimer = () => {
+      const minutes = String(Math.floor(remaining / 60)).padStart(2, "0");
+      const seconds = String(remaining % 60).padStart(2, "0");
+      timerElement.textContent = `${minutes}:${seconds}`;
+    };
 
-    const button = $("spotPayBtn");
-    button.disabled = true;
-    button.textContent = "Processing Payment...";
+    const closePayment = () => {
+      if (state.paymentTimer) clearInterval(state.paymentTimer);
+      state.paymentTimer = null;
+      state.paymentProcessing = false;
+      overlay.remove();
+      document.body.style.overflow = "";
+    };
 
-    try {
-      const { data, error } = await window.sb.rpc(
-        "pay_tourist_spot_downpayment",
-        {
-          p_booking_reference: state.reservation.booking_reference,
-          p_payment_method: method,
-          p_payment_reference: reference,
-        },
-      );
-
-      if (error) throw error;
-      if (!data || !data.success) {
-        throw new Error(
-          (data && data.message) || "Payment could not be processed.",
-        );
+    const expireReservation = async () => {
+      if (finished || state.paymentProcessing) return;
+      state.paymentProcessing = true;
+      if (state.paymentTimer) clearInterval(state.paymentTimer);
+      state.paymentTimer = null;
+      payButton.disabled = true;
+      cancelButton.disabled = true;
+      try {
+        const { error } = await window.sb.rpc("expire_catalog_reservation", {
+          p_booking_reference: reservation.booking_reference,
+        });
+        if (error) throw error;
+        finished = true;
+        closePayment();
+        closeSpotReservationModal();
+        notifyChanged();
+        toast("Payment time expired. Reservation expired.");
+      } catch (error) {
+        console.error("Catalog reservation expiry error:", error);
+        toast(error.message || "Reservation timeout could not be saved.");
+        state.paymentProcessing = false;
+        cancelButton.disabled = false;
       }
+    };
 
-      state.reservation = data;
-      notifyChanged();
-      toast("Downpayment received. Your QR pass is ready!");
-      showQrStep();
-    } catch (error) {
-      console.error("Spot payment error:", error);
-      toast(
-        error.message || "Something went wrong while processing your payment.",
-      );
-    } finally {
-      button.disabled = false;
-      button.textContent = "Pay Downpayment";
+    const tick = () => {
+      remaining = Math.max(0, remaining - 1);
+      updateTimer();
+      if (remaining === 0) {
+        void expireReservation();
+      }
+    };
+    updateTimer();
+    if (remaining <= 0) {
+      void expireReservation();
+    } else {
+      state.paymentTimer = setInterval(tick, 1000);
     }
+
+    payButton.addEventListener("click", async () => {
+      if (finished || state.paymentProcessing) return;
+      state.paymentProcessing = true;
+      payButton.disabled = true;
+      cancelButton.disabled = true;
+      payButton.textContent = "Verifying payment...";
+      try {
+        const paymentReference = `SIM-${crypto.randomUUID()}`;
+        const { data, error } = await window.sb.rpc(
+          "confirm_catalog_downpayment",
+          {
+            p_booking_reference: reservation.booking_reference,
+            p_payment_method: $("spotPaymentMethod").value,
+            p_payment_reference: paymentReference,
+          },
+        );
+        if (error) throw error;
+        if (!data || !data.success) {
+          throw new Error(data?.message || "Payment could not be confirmed.");
+        }
+
+        finished = true;
+        state.reservation = data;
+        closePayment();
+        notifyChanged();
+        toast("Downpayment received. Your reservation is confirmed!");
+        showQrStep();
+        openModal();
+      } catch (error) {
+        console.error("Catalog payment error:", error);
+        toast(error.message || "Payment could not be confirmed.");
+        state.paymentProcessing = false;
+        payButton.disabled = remaining <= 0;
+        cancelButton.disabled = false;
+        payButton.textContent =
+          remaining <= 0
+            ? "Payment window expired"
+            : "Simulate successful payment";
+      }
+    });
+
+    cancelButton.addEventListener("click", async () => {
+      if (finished || state.paymentProcessing) return;
+      state.paymentProcessing = true;
+      payButton.disabled = true;
+      cancelButton.disabled = true;
+      cancelButton.textContent = "Cancelling reservation...";
+      try {
+        const { error } = await window.sb.rpc("cancel_catalog_reservation", {
+          p_booking_reference: reservation.booking_reference,
+        });
+        if (error) throw error;
+        finished = true;
+        closePayment();
+        closeSpotReservationModal();
+        notifyChanged();
+        toast("Reservation cancelled.");
+      } catch (error) {
+        console.error("Catalog reservation cancellation error:", error);
+        toast(error.message || "Reservation could not be cancelled.");
+        state.paymentProcessing = false;
+        payButton.disabled = false;
+        cancelButton.disabled = false;
+        cancelButton.textContent = "Cancel reservation";
+      }
+    });
   }
 
   /* ---------- step 3: QR (only if the downpayment is paid) ---------- */
@@ -521,6 +586,10 @@
     }
 
     $("spotQrImg").src = qrUrl(r.reservation_qr_code);
+    $("spotQrStatus").textContent =
+      Number(r.downpayment_amount) === 0
+        ? "RESERVATION CONFIRMED"
+        : "DOWNPAYMENT PAID";
     $("spotQrCode").textContent = r.booking_reference;
     $("spotQrName").textContent = state.spotName;
     $("spotQrGuest").textContent = r.visitor_name || state.guestName;
@@ -542,7 +611,7 @@
     }
 
     const { data: row, error } = await window.sb
-      .from("tourist_spot_reservations")
+      .from("catalog_reservations")
       .select("*")
       .eq("booking_reference", bookingReference)
       .maybeSingle();
@@ -551,26 +620,34 @@
       toast("Reservation not found.");
       return;
     }
+    if (row.payment_status === "cancelled" || row.payment_status === "expired") {
+      toast(`This reservation is ${row.payment_status}.`);
+      return;
+    }
 
     const { data: spot } = await window.sb
-      .from("tourist_spots")
-      .select("name,location")
-      .eq("id", row.tourist_spot_id)
+      .from("catalog")
+      .select("title,location")
+      .eq("id", row.catalog_id)
       .maybeSingle();
 
     ensureModal();
-    state.spotId = row.tourist_spot_id;
-    state.spotName = (spot && spot.name) || "Tourist Attraction";
+    state.spotId = row.catalog_id;
+    state.spotName = (spot && spot.title) || row.catalog_title || "Tourist Attraction";
     state.location = (spot && spot.location) || "";
     state.guestName = row.visitor_name;
+    state.guestEmail = row.visitor_email || "";
     state.reservation = row;
 
-    if (row.reservation_qr_code && row.payment_status !== "pending") {
+    if (
+      row.reservation_qr_code &&
+      !["pending_payment", "pending"].includes(row.payment_status)
+    ) {
       showQrStep();
+      openModal();
     } else {
       showPaymentStep();
     }
-    openModal();
   }
 
   function closeSpotReservationModal() {
@@ -589,5 +666,4 @@
   window.closeSpotReservationModal = closeSpotReservationModal;
   window.updateSpotSummary = updateSpotSummary;
   window.submitSpotReservation = submitSpotReservation;
-  window.submitSpotPayment = submitSpotPayment;
 })(); 

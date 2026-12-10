@@ -13,8 +13,10 @@ const isAttractionsConfigured =
   !ATTRACTIONS_SUPABASE_KEY.includes("YOUR_ATTRACTIONS_SUPABASE");
 
 window.sbAttractions = isAttractionsConfigured
-  ? window.supabase.createClient(
-      ATTRACTIONS_SUPABASE_URL,
-      ATTRACTIONS_SUPABASE_KEY,
-    )
+  ? ATTRACTIONS_SUPABASE_URL === SUPABASE_URL
+    ? window.sb
+    : window.supabase.createClient(
+        ATTRACTIONS_SUPABASE_URL,
+        ATTRACTIONS_SUPABASE_KEY,
+      )
   : null;

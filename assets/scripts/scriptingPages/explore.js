@@ -1,12 +1,36 @@
 /* =========================================================
-   EXPLORE PAGE SCRIPT (TOURIST SPOTS ONLY)
+   EXPLORE PAGE SCRIPT (CATALOG DESTINATIONS)
    Supabase data source:
-   - public.tourist_spots
+   - public.catalog
 ========================================================= */
 
 document.addEventListener("DOMContentLoaded", initializeExplore);
 
 let exploreSpots = [];
+let exploreLoadError = "";
+
+const EXPLORE_CATALOG_TITLES = [
+  "Tandang Sora National Shrine",
+  "Araneta City",
+  "Kaida Contemporary",
+  "La Mesa Ecopark",
+  "Quezon Memorial Shrine",
+  "Ninoy Aquino Parks and Wildlife Center",
+  "Tomas Morato Avenue",
+  "Maginhawa",
+  "Presidential Car Museum",
+  "EDSA People Power Monument",
+  "MiraNila Heritage House and Library",
+  "Binondo (Chinatown)",
+  "Divisoria Mall",
+  "Mehan Garden Manila",
+  "Rizal Park",
+  "Fort Santiago",
+  "Baluarte de San Diego",
+  "Intramuros",
+  "Bahay Tsinoy",
+  "Manila Central Post Office",
+];
 
 const exploreCategoryLabels = {
   "Historical Site": "Historical Site",
@@ -85,69 +109,59 @@ async function initializeExplore() {
 ========================================================= */
 
 async function fetchExploreSpots() {
-  if (window.sb) {
-    try {
-      const data = await fetchAllActiveRows("tourist_spots", "*", "name");
-
-      if (data.length > 0) {
-        exploreSpots = data;
-        return;
-      }
-    } catch (err) {
-      console.warn(
-        "Supabase tourist_spots fetch error, falling back to local dataset:",
-        err,
-      );
-    }
+  if (!window.sb) {
+    exploreLoadError =
+      "Supabase connection is not initialized. Please check supabase-client.js.";
+    showExploreMessage(exploreLoadError, "error");
+    return;
   }
 
-  // Graceful fallback to destinationsData spots if Supabase is offline or empty
-  if (typeof destinationsData !== "undefined" && Array.isArray(destinationsData)) {
-    exploreSpots = destinationsData.map((d, index) => ({
-      id: d.id || `spot-${index}`,
-      name: d.spot.name,
-      description: d.spot.desc,
-      category: d.category,
-      location: d.location,
-      city: d.location.split(",")[0]?.trim() || d.location,
-      province: d.location.split(",")[1]?.trim() || "",
-      image_url: d.spot.image,
-      entrance_fee: d.spot.fee,
-      opening_hours: d.spot.hours,
-      tag: d.spot.tag,
-      pairIndex: index,
-    }));
-  }
-}
-
-async function fetchAllActiveRows(table, columns, orderColumn) {
-  const pageSize = 1000;
-  const rows = [];
-  let pageStart = 0;
-
-  while (true) {
-    let query = window.sb
-      .from(table)
-      .select(columns)
-      .eq("is_active", true)
-      .order(orderColumn, { ascending: true });
-
-    if (orderColumn !== "id") {
-      query = query.order("id", { ascending: true });
-    }
-
-    const { data, error } = await query.range(
-      pageStart,
-      pageStart + pageSize - 1,
-    );
+  try {
+    const { data, error } = await window.sb
+      .from("catalog")
+      .select("*")
+      .in("title", EXPLORE_CATALOG_TITLES)
+      .eq("status", "active")
+      .order("title", { ascending: true });
 
     if (error) throw error;
 
-    const page = Array.isArray(data) ? data : [];
-    rows.push(...page);
+    const requestedTitles = new Set(EXPLORE_CATALOG_TITLES);
+    const seenIds = new Set();
+    const seenTitles = new Set();
+    exploreSpots = (Array.isArray(data) ? data : []).filter((spot) => {
+      if (
+        !requestedTitles.has(spot.title) ||
+        seenIds.has(String(spot.id)) ||
+        seenTitles.has(spot.title)
+      ) {
+        return false;
+      }
+      seenIds.add(String(spot.id));
+      seenTitles.add(spot.title);
+      return true;
+    });
 
-    if (page.length < pageSize) return rows;
-    pageStart += pageSize;
+    if (exploreSpots.length !== EXPLORE_CATALOG_TITLES.length) {
+      const receivedTitles = new Set(exploreSpots.map((spot) => spot.title));
+      const missingTitles = EXPLORE_CATALOG_TITLES.filter(
+        (title) => !receivedTitles.has(title),
+      );
+      exploreLoadError =
+        `Loaded ${exploreSpots.length} of ${EXPLORE_CATALOG_TITLES.length} requested destinations. Missing: ${missingTitles.join(", ")}.`;
+      console.error("Some requested catalog destinations were not returned.", {
+        expected: EXPLORE_CATALOG_TITLES.length,
+        received: exploreSpots.length,
+        missing: missingTitles,
+      });
+    } else {
+      exploreLoadError = "";
+    }
+  } catch (err) {
+    console.error("Supabase catalog fetch error:", err);
+    exploreLoadError =
+      "Unable to load tourist destinations from the catalog. Please try again later.";
+    showExploreMessage(exploreLoadError, "error");
   }
 }
 
@@ -178,9 +192,10 @@ function renderExploreSpots() {
   const filteredSpots = exploreSpots.filter((spot) => {
     const matchesCategory =
       selectedCategory === "all" ||
-      spot.category?.trim().toLowerCase() === selectedCategory.toLowerCase();
+      String(spot.category || "").trim().toLowerCase() ===
+        selectedCategory.toLowerCase();
 
-    const spotLocationText = [spot.city, spot.location, spot.province]
+    const spotLocationText = [spot.location, spot.city, spot.province]
       .filter(Boolean)
       .join(" ")
       .toLowerCase();
@@ -188,18 +203,19 @@ function renderExploreSpots() {
     const matchesLocation =
       selectedLocation === "all" ||
       (selectedLocation.toLowerCase() === "manila"
-        ? /\bmanila\b/i.test(spot.city || "") ||
-          (/\bmanila\b/i.test(spotLocationText) && !/quezon city/i.test(spotLocationText))
+        ? /\bmanila\b/i.test(spotLocationText) &&
+          !/quezon city/i.test(spotLocationText)
         : spotLocationText.includes(selectedLocation.toLowerCase()));
 
     const searchableText = [
-      spot.name,
+      spot.title,
       spot.description,
       spot.location,
       spot.city,
       spot.province,
       spot.category,
       spot.tag,
+      spot.badge,
     ]
       .filter(Boolean)
       .join(" ")
@@ -215,25 +231,28 @@ function renderExploreSpots() {
       const dateA = a.created_at ? new Date(a.created_at).getTime() : 0;
       const dateB = b.created_at ? new Date(b.created_at).getTime() : 0;
       if (dateB !== dateA) return dateB - dateA;
-      return Number(b.id || 0) - Number(a.id || 0);
+      return String(b.id || "").localeCompare(String(a.id || ""));
     }
     if (selectedSort === "capacity-desc") {
       return parseCapacity(b.capacity_per_slot) - parseCapacity(a.capacity_per_slot);
     }
-    return String(a.name || "").localeCompare(String(b.name || ""));
+    return String(a.title || "").localeCompare(String(b.title || ""));
   });
 
   if (!filteredSpots.length) {
     grid.innerHTML = `
-      <div class="explore-message">
-        <h3>No matching tourist attractions</h3>
-        <p style="margin-top: 6px; color: var(--muted);">Try adjusting your search criteria or category filter.</p>
+      <div class="explore-message ${exploreLoadError ? "explore-message-error" : ""}">
+        <h3>${exploreLoadError ? "Catalog destinations could not be fully loaded" : "No matching tourist attractions"}</h3>
+        <p style="margin-top: 6px; color: var(--muted);">${escapeExploreHtml(exploreLoadError || "Try adjusting your search criteria or category filter.")}</p>
       </div>
     `;
     return;
   }
 
-  grid.innerHTML = filteredSpots.map((spot) => renderSpotCard(spot)).join("");
+  grid.innerHTML = `
+    ${exploreLoadError ? `<div class="explore-message explore-message-error">${escapeExploreHtml(exploreLoadError)}</div>` : ""}
+    ${filteredSpots.map((spot) => renderSpotCard(spot)).join("")}
+  `;
 
   attachImageFallbacks();
   if (window.lucide) {
@@ -249,31 +268,27 @@ function renderSpotCard(spot) {
   const category =
     exploreCategoryLabels[spot.category] || spot.category || "Attraction";
 
-  const image = safeImageUrl(spot.image_url);
-  const locationParts = [spot.city, spot.province].filter(
-    (part) => part && part.trim().toLowerCase() !== "unknown",
-  );
-  const location = locationParts.join(", ") || spot.location || "Philippines";
-
-  // Fallback (offline) spots have no real Supabase id, so they can't be booked
-  const canBook =
-    spot.pairIndex === undefined && spot.id !== null && spot.id !== undefined;
+  const image = safeImageUrl(spot.image);
+  const location = spot.location || "Philippines";
 
   const isFavorite = typeof favoritesStore !== "undefined" && favoritesStore.has(String(spot.id));
   const hotelSearchParams = new URLSearchParams({
-    search: spot.city || spot.name || "",
+    search: location || spot.title || "",
   });
 
-  if (spot.pairIndex === undefined && spot.id !== null && spot.id !== undefined) {
-    hotelSearchParams.set("spot_id", String(spot.id));
-  }
+  hotelSearchParams.set("spot_id", String(spot.id));
+  const price = spot.price_label || spot.admission || formatExplorePeso(spot.price);
+  const rating = Number(spot.rating);
+  const ratingText = Number.isFinite(rating)
+    ? `${rating.toFixed(1)} ★${spot.reviews ? ` · ${spot.reviews} reviews` : ""}`
+    : spot.rating || "Not rated";
 
   return `
     <article class="explore-record-card">
       <div class="explore-card-image">
         ${
           image
-            ? `<img src="${escapeExploreHtml(image)}" alt="${escapeExploreHtml(spot.name)}" loading="lazy">`
+            ? `<img src="${escapeExploreHtml(image)}" alt="${escapeExploreHtml(spot.title)}" loading="lazy">`
             : `<div class="explore-image-fallback">No image available</div>`
         }
         <span class="explore-category">${escapeExploreHtml(category)}</span>
@@ -284,7 +299,7 @@ function renderSpotCard(spot) {
 
       <div class="explore-card-content">
         <div class="explore-card-heading">
-          <h3>${escapeExploreHtml(spot.name)}</h3>
+          <h3>${escapeExploreHtml(spot.title)}</h3>
           <p class="explore-location">
             <i data-lucide="map-pin"></i>
             ${escapeExploreHtml(location)}
@@ -292,8 +307,17 @@ function renderSpotCard(spot) {
         </div>
 
         <p class="explore-description">
-          ${escapeExploreHtml(spot.description || "Explore this iconic Philippine travel destination.")}
+          ${escapeExploreHtml(spot.description || "No description available.")}
         </p>
+
+        <div class="explore-spot-details">
+          <div><span>Admission</span><strong>${escapeExploreHtml(price)}</strong></div>
+          <div><span>Rating</span><strong>${escapeExploreHtml(ratingText)}</strong></div>
+          <div><span>Operating Hours</span><strong>${escapeExploreHtml(spot.operating_hours || "Not specified")}</strong></div>
+          <div><span>Capacity</span><strong>${escapeExploreHtml(spot.capacity_per_slot || "Not specified")}</strong></div>
+        </div>
+
+        ${spot.badge ? `<span class="explore-category" style="position:static; align-self:flex-start; margin:0 0 12px;">${escapeExploreHtml(spot.badge)}</span>` : ""}
 
         <div class="explore-card-actions">
           <a href="hotels.html?${escapeExploreHtml(hotelSearchParams.toString())}" class="btn btn-secondary" style="flex:1; justify-content:center; text-decoration:none;">
@@ -304,7 +328,7 @@ function renderSpotCard(spot) {
             type="button"
             class="btn btn-primary"
             style="flex:1; justify-content:center;"
-            ${canBook ? `onclick="openSpotReservationModal('${escapeExploreHtml(String(spot.id))}')"` : "disabled title=\"Booking is unavailable while offline\""}
+            onclick="openSpotReservationModal('${escapeExploreHtml(String(spot.id))}')"
           >
             <i data-lucide="ticket"></i>
             Book Now
@@ -336,7 +360,8 @@ function updatePillCounts() {
     if (category === "all") return;
 
     const count = exploreSpots.filter(
-      (spot) => spot.category?.toLowerCase() === category.toLowerCase(),
+      (spot) =>
+        String(spot.category || "").toLowerCase() === category.toLowerCase(),
     ).length;
 
     const originalLabel =
@@ -418,7 +443,9 @@ function safeImageUrl(url) {
 }
 
 function formatExplorePeso(amount) {
-  return `₱${Number(amount).toLocaleString("en-PH", {
+  const value = Number(amount);
+  if (!Number.isFinite(value)) return "Not specified";
+  return `₱${value.toLocaleString("en-PH", {
     minimumFractionDigits: 2,
     maximumFractionDigits: 2,
   })}`;

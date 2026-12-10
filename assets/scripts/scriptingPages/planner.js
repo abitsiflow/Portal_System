@@ -10,14 +10,22 @@
 /* ─── Chatbot & Persistence State ─── */
 
 const DEFAULT_WELCOME_TEXT =
-  "Mabuhay! 🌴 I am your Philippine AI Itinerary Planner. Tell me where you want to travel, how many days you have, and your estimated budget. Let's plan your trip!";
+  "Mabuhay! I can help plan a trip using attractions currently listed in our catalog. Tell me your preferred location, interests, available time, and budget.";
+let plannerDestinationLocations = [];
 
 function createWelcomeMessage() {
   return {
     sender: "bot",
-    text: DEFAULT_WELCOME_TEXT,
+    text: getPlannerWelcomeText(),
     time: "Just now",
+    isWelcome: true,
   };
+}
+
+function getPlannerWelcomeText() {
+  const locations = plannerDestinationLocations.map((item) => item.location);
+  if (!locations.length) return DEFAULT_WELCOME_TEXT;
+  return `Mabuhay! I can help plan a trip using active catalog attractions in ${locations.join(" and ")}. Tell me your interests, available time, and budget.`;
 }
 
 let chatHistory = [createWelcomeMessage()];
@@ -28,6 +36,7 @@ let activeItinerary = null;
 let isChatRequestPending = false;
 let pendingRequestSessionId = null;
 let isHistoryPanelOpen = false;
+let aiRateLimitUntil = 0;
 
 /* ─── Helpers ─── */
 
@@ -50,6 +59,20 @@ function getCurrentTime() {
     hour: "2-digit",
     minute: "2-digit",
   });
+}
+
+function formatCatalogPrice(value) {
+  if (value === null || value === undefined || value === "") {
+    return "Unavailable in the catalog";
+  }
+
+  const amount = Number(value);
+  if (!Number.isFinite(amount)) return String(value);
+
+  return `₱${amount.toLocaleString("en-PH", {
+    minimumFractionDigits: 2,
+    maximumFractionDigits: 2,
+  })}`;
 }
 
 function formatMessageTime(isoString) {
@@ -506,8 +529,35 @@ function renderLiveItineraryHtml() {
                               &middot;
                               ${escapeHtml(item.name ?? item.description)}
                               ${
+                                item.category || item.location
+                                  ? `<p>${escapeHtml(
+                                      [item.category, item.location]
+                                        .filter(Boolean)
+                                        .join(" · "),
+                                    )}</p>`
+                                  : ""
+                              }
+                              ${
                                 item.description
                                   ? `<p>${escapeHtml(item.description)}</p>`
+                                  : ""
+                              }
+                              <p>Operating hours: ${escapeHtml(
+                                item.operating_hours ||
+                                  "Unavailable in the catalog",
+                              )}</p>
+                              <p>Catalog price: ${escapeHtml(
+                                formatCatalogPrice(
+                                  item.price ??
+                                    item.price_label ??
+                                    item.admission,
+                                ),
+                              )}</p>
+                              ${
+                                item.rating !== null &&
+                                item.rating !== undefined &&
+                                item.rating !== ""
+                                  ? `<p>Catalog rating: ${escapeHtml(item.rating)}</p>`
                                   : ""
                               }
                             </div>
@@ -587,13 +637,7 @@ function startNewChat() {
     saveActiveSessionToStorage(currentUserId, null);
   }
   activeItinerary = null;
-  chatHistory = [
-    {
-      sender: "bot",
-      text: "Mabuhay! 🌴 Let's plan a new Philippine adventure. Where would you like to go?",
-      time: "Just now",
-    },
-  ];
+  chatHistory = [createWelcomeMessage()];
 
   updateChatFeedDom();
   updateLiveItineraryDom();
@@ -648,13 +692,14 @@ function handleChatSubmit(e) {
   const text = input.value.trim();
 
   if (!text) return;
+  if (notifyAiRateLimitCooldown()) return;
 
   input.value = "";
   submitChatMessage(text);
 }
 
 function sendQuickPrompt(promptText) {
-  if (isChatRequestPending) return;
+  if (isChatRequestPending || notifyAiRateLimitCooldown()) return;
 
   submitChatMessage(promptText);
 }
@@ -668,15 +713,16 @@ async function fetchActiveDestinations() {
     throw new Error("Supabase client is not initialized.");
   }
 
-  const groupedDestinations = new Map();
+  const activeAttractions = [];
+  const seenIds = new Set();
   let offset = 0;
 
   while (true) {
     const { data, error } = await window.sb
-      .from("tourist_spots")
-      .select("id, name, city, province")
-      .eq("is_active", true)
-      .order("id", { ascending: true })
+      .from("catalog")
+      .select("id, title, category, location, status")
+      .eq("status", "active")
+      .order("title", { ascending: true })
       .range(offset, offset + DESTINATION_QUERY_PAGE_SIZE - 1);
 
     if (error) {
@@ -684,37 +730,139 @@ async function fetchActiveDestinations() {
     }
 
     if (!Array.isArray(data)) {
-      throw new Error("Supabase returned an invalid tourist spots response.");
+      throw new Error("Supabase returned an invalid catalog response.");
     }
 
-    for (const spot of data) {
-      const city = typeof spot.city === "string" ? spot.city.trim() : "";
-      const province = typeof spot.province === "string"
-        ? spot.province.trim()
-        : "";
-      if (!city || !province) continue;
-
-      const key = `${city.toLowerCase()}\u0000${province.toLowerCase()}`;
-      const existing = groupedDestinations.get(key);
-      if (existing) {
-        existing.spotCount += 1;
-      } else {
-        groupedDestinations.set(key, {
-          city,
-          province,
-          spotCount: 1,
-        });
+    for (const attraction of data) {
+      const id = String(attraction.id ?? "");
+      if (
+        !id ||
+        typeof attraction.title !== "string" ||
+        attraction.status !== "active" ||
+        seenIds.has(id)
+      ) {
+        continue;
       }
+      seenIds.add(id);
+      activeAttractions.push(attraction);
     }
 
     if (data.length < DESTINATION_QUERY_PAGE_SIZE) break;
     offset += DESTINATION_QUERY_PAGE_SIZE;
   }
 
-  return Array.from(groupedDestinations.values()).sort((a, b) =>
-    a.province.localeCompare(b.province, undefined, { sensitivity: "base" }) ||
-    a.city.localeCompare(b.city, undefined, { sensitivity: "base" })
-  );
+  const groupedDestinations = new Map();
+  for (const attraction of activeAttractions) {
+    const location = getCatalogLocationLabel(attraction.location);
+    if (!location) continue;
+
+    const key = location.toLocaleLowerCase();
+    const destination = groupedDestinations.get(key) || {
+      location,
+      spotCount: 0,
+      categories: new Map(),
+    };
+    destination.spotCount += 1;
+
+    const category = typeof attraction.category === "string"
+      ? attraction.category.trim()
+      : "";
+    if (category) {
+      destination.categories.set(
+        category,
+        (destination.categories.get(category) || 0) + 1,
+      );
+    }
+
+    groupedDestinations.set(key, destination);
+  }
+
+  return Array.from(groupedDestinations.values())
+    .map((destination) => ({
+      ...destination,
+      categories: Array.from(destination.categories.entries())
+        .map(([name, count]) => ({ name, count })),
+    }))
+    .sort((a, b) =>
+      a.location.localeCompare(b.location, undefined, {
+        sensitivity: "base",
+      })
+    );
+}
+
+function getCatalogLocationLabel(locationValue) {
+  if (typeof locationValue !== "string") return "";
+
+  const location = locationValue.trim();
+  if (!location) return "";
+
+  const parts = location
+    .split(/[,;|/]/)
+    .map((part) => part.trim())
+    .filter((part) =>
+      part &&
+      !/^(?:\d{4,6}\s+)?(?:metro manila|national capital region|ncr|philippines)$/i
+        .test(part)
+    );
+
+  return parts[parts.length - 1] || "";
+}
+
+function updateCatalogWelcomeMessage() {
+  const welcome = chatHistory.find((message) => message.isWelcome);
+  if (!welcome) return;
+
+  welcome.text = getPlannerWelcomeText();
+  updateChatFeedDom();
+}
+
+function renderDestinationQuickPrompts(destinations) {
+  const container = document.querySelector(".chat-quick-prompts");
+  if (!container) return;
+
+  if (destinations.length === 0) {
+    renderQuickPromptStatus(
+      container,
+      "No active attractions with a catalog location are available right now.",
+    );
+    return;
+  }
+
+  const prompts = destinations.map((destination) => ({
+    label: `${destination.location} · ${destination.spotCount} attractions`,
+    prompt: `Help me plan a trip in ${destination.location} using only active catalog attractions. Ask about my interests, available time, or budget if needed.`,
+    ariaLabel: `Plan a trip using active catalog attractions in ${destination.location}.`,
+  }));
+  const categoryPrompts = destinations
+    .flatMap((destination) =>
+      destination.categories.map((category) => ({
+        label: `${category.name} · ${destination.location}`,
+        prompt: `Suggest ${category.name.toLowerCase()} attractions in ${destination.location} using only active catalog entries.`,
+        ariaLabel: `Find ${category.name} attractions in ${destination.location}.`,
+        count: category.count,
+      }))
+    )
+    .sort((a, b) => b.count - a.count)
+    .slice(0, 3);
+
+  prompts.push(...categoryPrompts);
+  prompts.push({
+    label: "Plan around my budget",
+    prompt: "Help me choose active catalog attractions based on my budget and interests. Ask me for any details you need.",
+    ariaLabel: "Choose active catalog attractions based on my budget and interests.",
+  });
+
+  container.replaceChildren();
+
+  for (const suggestion of prompts) {
+    const button = document.createElement("button");
+    button.type = "button";
+    button.className = "prompt-pill";
+    button.textContent = suggestion.label;
+    button.setAttribute("aria-label", suggestion.ariaLabel);
+    button.addEventListener("click", () => sendQuickPrompt(suggestion.prompt));
+    container.appendChild(button);
+  }
 }
 
 function renderQuickPromptStatus(container, message) {
@@ -725,67 +873,75 @@ function renderQuickPromptStatus(container, message) {
   container.replaceChildren(status);
 }
 
-function renderDestinationQuickPrompts(destinations) {
-  const container = document.querySelector(".chat-quick-prompts");
-  if (!container) return;
-
-  if (destinations.length === 0) {
-    renderQuickPromptStatus(
-      container,
-      "No active destinations are available right now.",
-    );
-    return;
-  }
-
-  container.replaceChildren();
-
-  for (const destination of destinations) {
-    const button = document.createElement("button");
-    const promptText =
-      `Plan a trip in ${destination.city}, ${destination.province} using available tourist spots from our database.`;
-
-    button.type = "button";
-    button.className = "prompt-pill";
-    button.textContent =
-      `${destination.city}, ${destination.province} · ${destination.spotCount} active spots`;
-    button.setAttribute(
-      "aria-label",
-      `Plan a trip in ${destination.city}, ${destination.province}. ${destination.spotCount} active tourist spots.`,
-    );
-    button.addEventListener("click", () => sendQuickPrompt(promptText));
-    container.appendChild(button);
-  }
-}
-
 async function initializePlannerQuickPrompts() {
   const container = document.querySelector(".chat-quick-prompts");
   if (!container) return;
 
-  renderQuickPromptStatus(container, "Loading destinations...");
+  renderQuickPromptStatus(container, "Loading active catalog attractions...");
 
   try {
     const destinations = await fetchActiveDestinations();
+    plannerDestinationLocations = destinations;
+    updateCatalogWelcomeMessage();
     renderDestinationQuickPrompts(destinations);
   } catch (error) {
-    console.error("Failed to load planner destinations:", error);
+    console.error("Failed to load planner catalog attractions:", error);
     renderQuickPromptStatus(
       container,
-      "Destinations are temporarily unavailable. Please try again later.",
+      "Catalog attractions are temporarily unavailable. Please try again later.",
     );
   }
 }
 
 /* ─── AI request helpers (retry + friendly errors) ─── */
 
-const RETRYABLE_STATUSES = [429, 500, 502, 503, 504];
+const RETRYABLE_STATUSES = [500, 502, 503, 504];
 const MAX_AI_ATTEMPTS = 3;
 
 function wait(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
+function parseRetryAfterSeconds(details, retryAfterHeader = "") {
+  try {
+    const responseBody = JSON.parse(details);
+    const retryAfterSeconds = Number(responseBody?.retry_after_seconds);
+    if (Number.isFinite(retryAfterSeconds) && retryAfterSeconds > 0) {
+      return Math.ceil(retryAfterSeconds);
+    }
+  } catch {
+    // The response body may not be JSON.
+  }
+
+  const headerSeconds = Number(retryAfterHeader);
+  if (Number.isFinite(headerSeconds) && headerSeconds > 0) {
+    return Math.ceil(headerSeconds);
+  }
+
+  const retryAt = Date.parse(retryAfterHeader);
+  if (Number.isFinite(retryAt) && retryAt > Date.now()) {
+    return Math.ceil((retryAt - Date.now()) / 1000);
+  }
+
+  return 30;
+}
+
+function getAiRateLimitRemainingSeconds() {
+  return Math.max(0, Math.ceil((aiRateLimitUntil - Date.now()) / 1000));
+}
+
+function notifyAiRateLimitCooldown() {
+  const remainingSeconds = getAiRateLimitRemainingSeconds();
+  if (!remainingSeconds) return false;
+
+  showToast(
+    `Please wait ${remainingSeconds} seconds before sending another AI request.`,
+  );
+  return true;
+}
+
 // Turns any Edge Function / Gemini error into something safe to show in the chat.
-function friendlyAiError(status, details) {
+function friendlyAiError(status, details, retryAfterSeconds = 0) {
   let serverError = "";
   if (details) {
     try {
@@ -805,7 +961,14 @@ function friendlyAiError(status, details) {
     return serverError;
   }
   if (status === 429) {
-    return "The AI assistant is getting too many requests. Please wait a moment and try again.";
+    if (/daily quota/i.test(serverError)) {
+      return serverError;
+    }
+    const waitSeconds = retryAfterSeconds ||
+      parseRetryAfterSeconds(details);
+    const rateLimitMessage = serverError ||
+      "The AI assistant is rate-limited.";
+    return `${rateLimitMessage} Please wait ${waitSeconds} seconds before trying again.`;
   }
   if (
     [500, 502, 503, 504].includes(status) ||
@@ -816,9 +979,9 @@ function friendlyAiError(status, details) {
   return serverError || "Sorry, I couldn't process that request. Please try again.";
 }
 
-// Calls the Edge Function, retrying temporary failures (502/503/504/429).
+// Calls the Edge Function, retrying temporary server failures but not rate limits.
 async function invokeItineraryFunction(body) {
-  let last = { status: 0, details: "" };
+  let last = { status: 0, details: "", retryAfterSeconds: 0 };
 
   for (let attempt = 1; attempt <= MAX_AI_ATTEMPTS; attempt++) {
     const { data, error } = await window.sb.functions.invoke(
@@ -830,9 +993,11 @@ async function invokeItineraryFunction(body) {
 
     let status = 0;
     let details = "";
+    let retryAfterHeader = "";
     try {
       if (error.context instanceof Response) {
         status = error.context.status;
+        retryAfterHeader = error.context.headers.get("Retry-After") || "";
         details = await error.context.clone().text();
       } else if (error.context) {
         details = JSON.stringify(error.context);
@@ -842,21 +1007,40 @@ async function invokeItineraryFunction(body) {
     }
 
     console.error(
-      `AI attempt ${attempt}/${MAX_AI_ATTEMPTS} failed:`,
+      status === 429
+        ? "AI request rate-limited; automatic retry skipped:"
+        : `AI attempt ${attempt}/${MAX_AI_ATTEMPTS} failed:`,
       status,
       details,
     );
-    last = { status, details };
+    last = { status, details, retryAfterSeconds: 0 };
+
+    if (status === 429) {
+      if (!/daily quota/i.test(details)) {
+        last.retryAfterSeconds = parseRetryAfterSeconds(
+          details,
+          retryAfterHeader,
+        );
+        aiRateLimitUntil = Math.max(
+          aiRateLimitUntil,
+          Date.now() + last.retryAfterSeconds * 1000,
+        );
+      }
+      break;
+    }
 
     const retryable =
-      RETRYABLE_STATUSES.includes(status) ||
-      /high demand|unavailable|overloaded/i.test(details);
+      status !== 429 &&
+      (RETRYABLE_STATUSES.includes(status) ||
+        /high demand|unavailable|overloaded/i.test(details));
     if (!retryable || attempt === MAX_AI_ATTEMPTS) break;
 
     await wait(1500 * attempt); // 1.5s, then 3s
   }
 
-  const err = new Error(friendlyAiError(last.status, last.details));
+  const err = new Error(
+    friendlyAiError(last.status, last.details, last.retryAfterSeconds),
+  );
   err.isFriendly = true;
   throw err;
 }
@@ -864,7 +1048,7 @@ async function invokeItineraryFunction(body) {
 /* ─── Actual Supabase AI Request + Persistent Save ─── */
 
 async function submitChatMessage(userText) {
-  if (isChatRequestPending) return;
+  if (isChatRequestPending || notifyAiRateLimitCooldown()) return;
 
   isChatRequestPending = true;
   let requestSessionId = activeSessionId;
