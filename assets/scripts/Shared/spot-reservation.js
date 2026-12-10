@@ -5,7 +5,7 @@
  * Steps inside ONE modal:
  *   1) Form    -> visit date, number of visitors, primary guest (logged-in user),
  *                 summary: subtotal, VAT 12%, total, 15% downpayment, remaining balance
- *   2) Payment -> a 15-minute QR Ph simulation modal
+ *   2) Payment -> a 15-minute payment simulation modal
  *   3) QR pass -> shown only after the downpayment is paid
  *
  * Needs: window.sb (Supabase client) and the SQL RPCs in supabase/migrations.
@@ -20,13 +20,6 @@
 (function () {
   const VAT_RATE = 0.12;
   const DOWNPAYMENT_RATE = 0.15;
-  const PAYMENT_METHODS = [
-    "QR Ph",
-    "GCash",
-    "Maya",
-    "Credit/Debit Card",
-    "Bank Transfer",
-  ];
 
   const state = {
     spotId: null,
@@ -171,6 +164,7 @@
             <p><strong>Visit Date:</strong> <span id="spotQrDate"></span></p>
             <p><strong>Visitors:</strong> <span id="spotQrVisitors"></span></p>
             <p><strong>Total Amount:</strong> <span id="spotQrTotal"></span></p>
+            <p id="spotQrPaymentMethodRow" hidden><strong>Payment Method:</strong> <span id="spotQrPaymentMethod"></span></p>
             <p><strong>Downpayment Paid:</strong> <span id="spotQrDown"></span></p>
             <p><strong>Balance on Visit:</strong> <span id="spotQrRemaining"></span></p>
             <p class="small subtle" style="margin-top: 10px">
@@ -397,7 +391,7 @@
     }
   }
 
-  /* ---------- step 2: 15-minute QR Ph payment ---------- */
+  /* ---------- step 2: 15-minute payment simulation ---------- */
   function visitorsOf(row) {
     return Number(row.visitors || 0);
   }
@@ -421,12 +415,12 @@
     overlay.innerHTML = `
       <div style="background:#fff;width:100%;max-width:420px;max-height:calc(100dvh - 32px);overflow:auto;border-radius:20px;padding:28px;text-align:center;color:#0f172a;box-shadow:0 20px 60px rgba(0,0,0,.2);">
         <h3 id="spotPaymentTitle" style="margin:0 0 4px;font-family:Fraunces,serif;color:#0d2b38;">Pay Downpayment</h3>
-        <p style="margin:0 0 16px;font-size:13px;color:#64748b;">Scan the QR Ph code to confirm your reservation.</p>
-        <img id="spotPaymentQr" alt="QR Ph payment code" width="180" height="180" style="width:180px;height:180px;object-fit:contain;margin:0 auto 12px;display:block;">
+        <p style="margin:0 0 16px;font-size:13px;color:#64748b;">Choose a payment method to confirm your reservation.</p>
+        <img id="spotPaymentQr" alt="Payment QR code" width="180" height="180" style="width:180px;height:180px;object-fit:contain;margin:0 auto 12px;display:block;">
         <div class="explore-field" style="text-align:left;margin-bottom:12px;">
           <label for="spotPaymentMethod">Simulated payment method</label>
           <select id="spotPaymentMethod">
-            ${PAYMENT_METHODS.map((method) => `<option value="${method}">${method}</option>`).join("")}
+            ${PORTAL_SUPPORTED_PAYMENT_METHODS.map((method) => `<option value="${method}">${method}</option>`).join("")}
           </select>
         </div>
         <div style="font-size:22px;font-weight:700;color:#0f766e;" id="spotPaymentAmount"></div>
@@ -441,13 +435,17 @@
     const paymentAmount = Number(reservation.downpayment_amount);
     $("spotPaymentAmount").textContent = peso(paymentAmount);
     $("spotPaymentReference").textContent = reservation.booking_reference;
-    $("spotPaymentQr").src = qrUrl(
-      `QRPH|REF:${reservation.booking_reference}|AMOUNT:${paymentAmount.toFixed(2)}`,
-    );
-
     const timerElement = $("spotPaymentTimer");
+    const paymentMethodSelect = $("spotPaymentMethod");
     const payButton = $("spotPaymentConfirm");
     const cancelButton = $("spotPaymentCancel");
+    const updatePaymentQr = () => {
+      $("spotPaymentQr").src = qrUrl(
+        `PAYMENT|METHOD:${paymentMethodSelect.value}|REF:${reservation.booking_reference}|AMOUNT:${paymentAmount.toFixed(2)}`,
+      );
+    };
+    paymentMethodSelect.addEventListener("change", updatePaymentQr);
+    updatePaymentQr();
     const expiresAt = reservation.expires_at
       ? new Date(reservation.expires_at).getTime()
       : Date.now() + 15 * 60 * 1000;
@@ -509,6 +507,12 @@
 
     payButton.addEventListener("click", async () => {
       if (finished || state.paymentProcessing) return;
+      const paymentMethod = paymentMethodSelect.value;
+      if (!PORTAL_SUPPORTED_PAYMENT_METHODS.includes(paymentMethod)) {
+        toast("Select a supported payment method.");
+        return;
+      }
+
       state.paymentProcessing = true;
       payButton.disabled = true;
       cancelButton.disabled = true;
@@ -519,7 +523,7 @@
           "confirm_catalog_downpayment",
           {
             p_booking_reference: reservation.booking_reference,
-            p_payment_method: $("spotPaymentMethod").value,
+            p_payment_method: paymentMethod,
             p_payment_reference: paymentReference,
           },
         );
@@ -597,6 +601,12 @@
     const n = visitorsOf(r);
     $("spotQrVisitors").textContent = `${n} Visitor${n === 1 ? "" : "s"}`;
     $("spotQrTotal").textContent = peso(r.total_amount);
+    const paymentMethodRow = $("spotQrPaymentMethodRow");
+    const paymentMethod = PORTAL_SUPPORTED_PAYMENT_METHODS.includes(r.payment_method)
+      ? r.payment_method
+      : "";
+    $("spotQrPaymentMethod").textContent = paymentMethod;
+    paymentMethodRow.hidden = !paymentMethod;
     $("spotQrDown").textContent = peso(r.downpayment_amount);
     $("spotQrRemaining").textContent = peso(r.remaining_balance);
 

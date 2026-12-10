@@ -1022,52 +1022,8 @@
             </div>
           </div>
 
-          <div class="payment-options" id="paymentOptions">
-            <label class="payment-option" data-method="GCash">
-              <input type="radio" name="paymentMethod" value="GCash" />
-              <div class="payment-radio"></div>
-              <span>GCash</span>
-            </label>
-
-            <label class="payment-option" data-method="Maya">
-              <input type="radio" name="paymentMethod" value="Maya" />
-              <div class="payment-radio"></div>
-              <span>Maya</span>
-            </label>
-
-            <label class="payment-option" data-method="Credit/Debit Card">
-              <input
-                type="radio"
-                name="paymentMethod"
-                value="Credit/Debit Card"
-              />
-              <div class="payment-radio"></div>
-              <span>Card</span>
-            </label>
-
-            <label class="payment-option" data-method="Cash">
-              <input type="radio" name="paymentMethod" value="Cash" />
-              <div class="payment-radio"></div>
-              <span>Cash</span>
-            </label>
-
-            <label class="payment-option" data-method="MariBank">
-              <input type="radio" name="paymentMethod" value="MariBank" />
-              <div class="payment-radio"></div>
-              <span>MariBank</span>
-            </label>
-
-            <label class="payment-option" data-method="GoTyme">
-              <input type="radio" name="paymentMethod" value="GoTyme" />
-              <div class="payment-radio"></div>
-              <span>GoTyme</span>
-            </label>
-
-            <label class="payment-option" data-method="CIMB">
-              <input type="radio" name="paymentMethod" value="CIMB" />
-              <div class="payment-radio"></div>
-              <span>CIMB</span>
-            </label>
+          <div class="payment-options" id="paymentOptions" aria-live="polite">
+            <p id="paymentMethodsStatus">Loading active payment methods...</p>
           </div>
 
           <div class="payment-status-badge">
@@ -1079,7 +1035,7 @@
 
         <!-- ─── Submit Button ─── -->
         <div class="submit-section">
-          <button type="submit" class="btn-submit" id="btnSubmit">
+          <button type="submit" class="btn-submit" id="btnSubmit" disabled>
             <span class="btn-text"
               ><i class="fa-solid fa-paper-plane"></i> Submit Reservation</span
             >
@@ -1189,6 +1145,9 @@
       const alertErrorText = document.getElementById("alertErrorText");
       const alertSuccess = document.getElementById("alertSuccess");
       const confirmView = document.getElementById("confirmationView");
+      const paymentOptions = document.getElementById("paymentOptions");
+      const SUPPORTED_PAYMENT_METHODS = ["GCash", "QRPH", "PayMaya"];
+      let activePaymentMethods = new Set();
 
       // ─── Room Rates Map ───
       const ROOM_RATES = {
@@ -1208,6 +1167,71 @@
           })
         );
       }
+
+      async function loadActivePaymentMethods() {
+        const { data, error } = await sb
+          .from("hotel_payment_methods")
+          .select("method_name, is_active")
+          .eq("is_active", true)
+          .order("method_name", { ascending: true });
+
+        if (error) {
+          console.error("Could not load hotel payment methods:", error);
+          paymentOptions.textContent =
+            "Active payment methods could not be loaded.";
+          showError("Could not load active payment methods. Please try again later.");
+          return;
+        }
+
+        const methods = [
+          ...new Set(
+            (data || [])
+              .filter(
+                (method) =>
+                  method.is_active &&
+                  SUPPORTED_PAYMENT_METHODS.includes(method.method_name),
+              )
+              .map((method) => method.method_name),
+          ),
+        ].sort(
+          (first, second) =>
+            SUPPORTED_PAYMENT_METHODS.indexOf(first) -
+            SUPPORTED_PAYMENT_METHODS.indexOf(second),
+        );
+
+        paymentOptions.replaceChildren();
+        if (!methods.length) {
+          paymentOptions.textContent =
+            "No supported payment methods are currently active.";
+          showError("No supported payment methods are currently available.");
+          return;
+        }
+
+        activePaymentMethods = new Set(methods);
+        methods.forEach((method) => {
+          const option = document.createElement("label");
+          option.className = "payment-option";
+          option.dataset.method = method;
+
+          const input = document.createElement("input");
+          input.type = "radio";
+          input.name = "paymentMethod";
+          input.value = method;
+          input.required = true;
+
+          const radio = document.createElement("div");
+          radio.className = "payment-radio";
+
+          const label = document.createElement("span");
+          label.textContent = method;
+
+          option.append(input, radio, label);
+          paymentOptions.appendChild(option);
+        });
+        btnSubmit.disabled = false;
+      }
+
+      void loadActivePaymentMethods();
 
       // ─── Date Formatter ───
       function formatDate(dateStr) {
@@ -1274,13 +1298,12 @@
       checkOutEl.addEventListener("change", calculateBilling);
 
       // ─── Payment Method Selection ───
-      const paymentOptions = document.querySelectorAll(".payment-option");
-      paymentOptions.forEach((opt) => {
-        opt.addEventListener("click", () => {
-          paymentOptions.forEach((o) => o.classList.remove("selected"));
-          opt.classList.add("selected");
-          opt.querySelector('input[type="radio"]').checked = true;
-        });
+      paymentOptions.addEventListener("change", (event) => {
+        if (event.target.name !== "paymentMethod") return;
+        paymentOptions
+          .querySelectorAll(".payment-option")
+          .forEach((option) => option.classList.remove("selected"));
+        event.target.closest(".payment-option").classList.add("selected");
       });
 
       // ─── Progress Bar ───
@@ -1446,7 +1469,7 @@
           return null;
         }
 
-        if (!paymentEl) {
+        if (!paymentEl || !activePaymentMethods.has(paymentEl.value)) {
           showError("Please select a payment method.");
           return null;
         }
@@ -1584,7 +1607,9 @@
         hideAlerts();
         updateProgress(1);
         calculateBilling();
-        paymentOptions.forEach((o) => o.classList.remove("selected"));
+        paymentOptions
+          .querySelectorAll(".payment-option")
+          .forEach((option) => option.classList.remove("selected"));
         document.getElementById("qrContainer").innerHTML = "";
         setMinDates();
         window.scrollTo({ top: 0, behavior: "smooth" });

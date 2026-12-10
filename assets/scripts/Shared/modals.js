@@ -417,6 +417,10 @@ const MODALS_HTML = `
                   <strong>Category:</strong>
                   <span id="passHotelRoom">5-Star Luxury Room</span>
                 </p>
+                <p id="passHotelPaymentMethodRow" hidden>
+                  <strong>Payment Method:</strong>
+                  <span id="passHotelPaymentMethod"></span>
+                </p>
                 <p class="small subtle" style="margin-top: 10px">
                   Scannable at hotel concierge for fast keycard issuance.
                 </p>
@@ -443,6 +447,7 @@ const MODALS_HTML = `
               <button
                 type="button"
                 class="btn btn-secondary"
+                id="printPassesBtn"
                 onclick="window.print()"
               >
                 <i data-lucide="printer"></i>
@@ -605,6 +610,9 @@ const MODALS_HTML = `
 function initModals() {
   if (!document.getElementById("bookingModal")) {
     document.body.insertAdjacentHTML("beforeend", MODALS_HTML);
+  }
+  if (document.body.dataset.page === "hotels") {
+    document.getElementById("printPassesBtn")?.remove();
   }
   refreshIcons();
 }
@@ -991,6 +999,43 @@ function updateBookingSummary() {
 }
 
 /* ─── Confirm booking (Supabase RPC) ─── */
+const PORTAL_SUPPORTED_PAYMENT_METHODS = Object.freeze([
+  "GCash",
+  "QRPH",
+  "PayMaya",
+]);
+const SUPPORTED_HOTEL_PAYMENT_METHODS = new Set(
+  PORTAL_SUPPORTED_PAYMENT_METHODS,
+);
+
+async function fetchActiveHotelPaymentMethods() {
+  const { data, error } = await window.sb
+    .from("hotel_payment_methods")
+    .select("method_name, is_active")
+    .eq("is_active", true)
+    .order("method_name", { ascending: true });
+
+  if (error) throw new Error(error.message || "Could not load payment methods.");
+
+  const methods = [
+    ...new Set(
+      (data || [])
+        .filter((method) => method.is_active && SUPPORTED_HOTEL_PAYMENT_METHODS.has(method.method_name))
+        .map((method) => method.method_name),
+    ),
+  ].sort(
+    (first, second) =>
+      PORTAL_SUPPORTED_PAYMENT_METHODS.indexOf(first) -
+      PORTAL_SUPPORTED_PAYMENT_METHODS.indexOf(second),
+  );
+
+  if (!methods.length) {
+    throw new Error("No supported hotel payment methods are currently active.");
+  }
+
+  return methods;
+}
+
 async function processConfirmBooking(e) {
   e.preventDefault();
 
@@ -1057,6 +1102,15 @@ async function processConfirmBooking(e) {
     number_of_guests: Number(room.guests),
   }));
 
+  let hotelPaymentMethods;
+  try {
+    hotelPaymentMethods = await fetchActiveHotelPaymentMethods();
+  } catch (error) {
+    console.error("Could not load hotel payment methods:", error);
+    showToast(error.message || "Could not load hotel payment methods.");
+    return;
+  }
+
   const confirmButton = document.getElementById("confirmBookingBtn");
   confirmButton.disabled = true;
   confirmButton.textContent = "Processing Reservation...";
@@ -1081,8 +1135,11 @@ async function processConfirmBooking(e) {
     closeBookingModal();
     showToast("Reservation saved. Pay the downpayment to confirm it.");
 
-    const paid = await openDownpaymentModal(data.booking_reference);
-    if (paid) {
+    const paymentMethod = await openDownpaymentModal(
+      data.booking_reference,
+      hotelPaymentMethods,
+    );
+    if (paymentMethod) {
       showHotelReservationQR({
         bookingReference: data.booking_reference,
         hotelName: item.hotel.name,
@@ -1091,6 +1148,7 @@ async function processConfirmBooking(e) {
         checkOutDate,
         rooms,
         paymentStatus: "partial",
+        paymentMethod,
       });
     }
 
@@ -1113,7 +1171,7 @@ async function processConfirmBooking(e) {
 const DOWNPAYMENT_WINDOW_SECONDS = 15 * 60;
 
 // Resolves true when the downpayment is confirmed, false when cancelled or expired.
-async function openDownpaymentModal(bookingReference) {
+async function openDownpaymentModal(bookingReference, paymentMethods) {
   const { data: res, error } = await window.sb
     .from("hotel_reservations")
     .select("downpayment_amount")
@@ -1130,12 +1188,24 @@ async function openDownpaymentModal(bookingReference) {
     "beforeend",
     `
     <div id="downpaymentModal" style="position:fixed; inset:0; z-index:2000; background:rgba(13,43,56,.7); display:flex; align-items:center; justify-content:center; padding:16px;">
-      <div style="background:#fff; width:100%; max-width:400px; border-radius:20px; padding:28px; text-align:center; color:#0f172a;">
+      <div style="background:#fff; width:100%; max-width:400px; max-height:calc(100dvh - 32px); overflow:auto; border-radius:20px; padding:28px; text-align:center; color:#0f172a;">
         <h3 style="margin:0 0 4px;">Pay Downpayment</h3>
-        <p style="margin:0 0 16px; font-size:13px; color:#64748b;">Scan the QR Ph code to confirm your reservation</p>
+        <p style="margin:0 0 16px; font-size:13px; color:#64748b;">Choose a payment method to confirm your reservation.</p>
         <img id="dpQrImg" alt="Payment QR" style="width:180px; height:180px; margin:0 auto 12px; display:block;" />
         <div style="font-size:22px; font-weight:700; color:#0f766e;">${formatPeso(Number(res.downpayment_amount))}</div>
         <div style="font-size:12px; color:#64748b; margin:4px 0;">Ref: ${bookingReference}</div>
+        <div class="explore-field" style="text-align:left;margin:12px 0;">
+          <label for="hotelPaymentMethod">Payment method</label>
+          <select id="hotelPaymentMethod" required>
+            <option value="">Select a payment method</option>
+            ${paymentMethods
+              .map(
+                (method) =>
+                  `<option value="${method}">${method}</option>`,
+              )
+              .join("")}
+          </select>
+        </div>
         <div style="font-size:13px; margin:8px 0 16px;">Time left: <strong id="dpTimer">15:00</strong></div>
         <button type="button" id="dpPayBtn" class="btn btn-primary" style="width:100%; margin-bottom:8px;">Simulate successful payment</button>
         <button type="button" id="dpCancelBtn" class="btn btn-secondary" style="width:100%;">Cancel reservation</button>
@@ -1156,7 +1226,7 @@ async function openDownpaymentModal(bookingReference) {
     let remaining = DOWNPAYMENT_WINDOW_SECONDS;
     let finished = false;
 
-    const finish = async (paid, message) => {
+    const finish = async (paid, message, paymentMethod = false) => {
       if (finished) return;
       finished = true;
       clearInterval(timer);
@@ -1168,7 +1238,7 @@ async function openDownpaymentModal(bookingReference) {
       overlay.remove();
       document.body.style.overflow = "";
       showToast(message);
-      resolve(paid);
+      resolve(paid ? paymentMethod : false);
     };
 
     const timer = setInterval(() => {
@@ -1180,11 +1250,17 @@ async function openDownpaymentModal(bookingReference) {
     }, 1000);
 
     payBtn.onclick = async () => {
+      const paymentMethod = document.getElementById("hotelPaymentMethod").value;
+      if (!SUPPORTED_HOTEL_PAYMENT_METHODS.has(paymentMethod)) {
+        showToast("Please select a payment method.");
+        return;
+      }
+
       payBtn.disabled = true;
       payBtn.textContent = "Verifying payment...";
       const { error: payError } = await window.sb.rpc("confirm_hotel_downpayment", {
         p_booking_reference: bookingReference,
-        p_payment_method: "QR Ph",
+        p_payment_method: paymentMethod,
       });
       if (payError) {
         payBtn.disabled = false;
@@ -1192,7 +1268,11 @@ async function openDownpaymentModal(bookingReference) {
         showToast(payError.message || "Payment could not be confirmed.");
         return;
       }
-      finish(true, "Downpayment received. Reservation confirmed!");
+      finish(
+        true,
+        "Downpayment received. Reservation confirmed!",
+        paymentMethod,
+      );
     };
 
     cancelBtn.onclick = () => finish(false, "Reservation cancelled.");
@@ -1218,6 +1298,17 @@ function showHotelReservationQR(booking) {
     `${booking.checkInDate} to ${booking.checkOutDate}`;
   document.getElementById("passHotelRoom").textContent =
     `${booking.rooms.length} room(s) · ${booking.paymentStatus}`;
+  const paymentMethodRow = document.getElementById(
+    "passHotelPaymentMethodRow",
+  );
+  const paymentMethod = SUPPORTED_HOTEL_PAYMENT_METHODS.has(
+    booking.paymentMethod,
+  )
+    ? booking.paymentMethod
+    : "";
+  document.getElementById("passHotelPaymentMethod").textContent =
+    paymentMethod;
+  paymentMethodRow.hidden = !paymentMethod;
 
   const heading = modal.querySelector(".modal-header-banner h3");
   if (heading) heading.textContent = "Your Hotel Reservation QR";
@@ -1245,6 +1336,7 @@ function showGeneratedDualPass(booking) {
   const item = destinationsData[booking.pairIndex] || destinationsData[0];
   const modal = document.getElementById("qrPassModal");
   if (!modal) return;
+  document.getElementById("passHotelPaymentMethodRow").hidden = true;
 
   // Make sure both cards are visible (showHotelReservationQR hides the first).
   modal

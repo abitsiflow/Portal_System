@@ -92,6 +92,7 @@ async function renderQrPass() {
           ${renderPassRow("Number of Rooms", roomCount)}
           ${renderPassRow("Total Amount", formatPeso(latest.total_amount))}
           ${renderPassRow("Downpayment", formatPeso(latest.downpayment_amount))}
+          ${renderPassRow("Payment Method", escapeQrHtml(latest.payment_method || latest.hotel_records?.[0]?.payment_method || "Not recorded"))}
         </div>
 
         <div class="pass-ticket-footer">
@@ -177,6 +178,7 @@ async function renderCatalogReservationPasses() {
             ${renderPassRow("Visit Date", escapeQrHtml(formatLongDate(reservation.visit_date)))}
             ${renderPassRow("Visitors", Number(reservation.visitors))}
             ${renderPassRow("Total Amount", formatPeso(reservation.total_amount))}
+            ${PORTAL_SUPPORTED_PAYMENT_METHODS.includes(reservation.payment_method) ? renderPassRow("Payment Method", escapeQrHtml(reservation.payment_method)) : ""}
             ${renderPassRow("Downpayment", formatPeso(reservation.downpayment_amount))}
             ${renderPassRow("Remaining Balance", formatPeso(reservation.remaining_balance))}
           </div>

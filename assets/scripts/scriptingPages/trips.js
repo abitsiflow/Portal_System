@@ -69,6 +69,11 @@ function renderCatalogTrip(reservation) {
     ["pending_payment", "pending"].includes(reservation.payment_status)
       ? `<button type="button" class="btn btn-primary" onclick="openSpotPaymentByReference('${escapeHtml(reservation.booking_reference)}')">Pay Downpayment</button>`
       : "";
+  const paymentMethodMarkup = PORTAL_SUPPORTED_PAYMENT_METHODS.includes(
+    reservation.payment_method,
+  )
+    ? `<p>Payment method: ${escapeHtml(reservation.payment_method)}</p>`
+    : "";
 
   return `
     <div class="trip-card">
@@ -84,6 +89,7 @@ function renderCatalogTrip(reservation) {
         <p>Total: <strong>${formatPeso(reservation.total_amount)}</strong></p>
         <p>Downpayment: ${formatPeso(reservation.downpayment_amount)}</p>
         <p>Remaining: ${formatPeso(reservation.remaining_balance)}</p>
+        ${paymentMethodMarkup}
       </div>
       <div class="trip-card-actions">
         <span class="tag tag--teal">${escapeHtml(reservation.payment_status)}</span>
@@ -138,6 +144,7 @@ async function renderTrips() {
         <div class="trip-card-meta">
           <p>Total: <strong>${formatPeso(b.total_amount)}</strong></p>
           <p>Downpayment: ${formatPeso(b.downpayment_amount)}</p>
+          <p>Payment method: ${escapeHtml(b.payment_method || b.hotel_records?.[0]?.payment_method || "Not recorded")}</p>
         </div>
         <div class="trip-card-actions">
           <span class="tag tag--teal">${escapeHtml(b.payment_status)}</span>

@@ -829,6 +829,11 @@ async function getTripsViewHtml() {
                       ${formatCurrency(booking.downpayment_amount)}
                     </p>
 
+                    <p>
+                      Payment Method:
+                      ${escapeHtml(booking.payment_method || booking.hotel_records?.[0]?.payment_method || "Not recorded")}
+                    </p>
+
                     <span class="tag tag--teal">
                       ${escapeHtml(booking.payment_status || "pending")}
                     </span>
