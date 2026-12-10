@@ -32,6 +32,20 @@ function renderPassRow(label, value) {
   return `<div class="pass-detail-row"><span>${label}</span><strong>${value}</strong></div>`;
 }
 
+function escapeQrHtml(value) {
+  return String(value ?? "").replace(
+    /[&<>"']/g,
+    (character) =>
+      ({
+        "&": "&amp;",
+        "<": "&lt;",
+        ">": "&gt;",
+        '"': "&quot;",
+        "'": "&#39;",
+      })[character],
+  );
+}
+
 async function renderQrPass() {
   const container = document.getElementById("qrContent");
   if (!container) return;
@@ -89,6 +103,89 @@ async function renderQrPass() {
       </div>
     </div>`;
 
+  if (window.lucide) lucide.createIcons();
+}
+
+async function renderCatalogReservationPasses() {
+  const container = document.getElementById("catalogQrContent");
+  if (!container) return;
+
+  if (!window.sb) {
+    container.innerHTML = `<div class="empty-panel"><h3>Supabase Unavailable</h3><p>Connect to Supabase to view your attraction passes.</p></div>`;
+    return;
+  }
+
+  const { data: reservations, error } = await window.sb
+    .from("catalog_reservations")
+    .select("*")
+    .order("created_at", { ascending: false });
+
+  if (error) {
+    console.error("Failed to load attraction reservations:", error);
+    container.innerHTML = `<div class="empty-panel"><h3>Unable to Load Attraction Passes</h3><p>Please try again later.</p></div>`;
+    return;
+  }
+
+  if (!reservations || !reservations.length) {
+    container.innerHTML = `<div class="empty-panel"><h3>No Attraction Passes Yet</h3><p>Book a tourist destination to see your reservation here.</p><a href="explore.html" class="btn btn-primary">Explore Destinations</a></div>`;
+    return;
+  }
+
+  const cards = reservations
+    .map((reservation) => {
+      const status = String(reservation.payment_status || "pending").toLowerCase();
+      const hasPass = Boolean(reservation.reservation_qr_code);
+      const pendingPayment = ["pending_payment", "pending"].includes(status);
+      const qrUrl = hasPass
+        ? qrImageUrl(reservation.reservation_qr_code)
+        : "";
+      const title = escapeQrHtml(reservation.catalog_title);
+      const reference = escapeQrHtml(reservation.booking_reference);
+      const statusMarkup = hasPass
+        ? `
+          <div class="pass-qr-area">
+            <img class="pass-qr-img" src="${qrUrl}" alt="Attraction reservation QR code" width="220" height="220" />
+            <span class="pass-code-label">${reference}</span>
+            <small>Present this QR code at the attraction entrance.</small>
+          </div>`
+        : `
+          <div class="pass-qr-pending">
+            <i data-lucide="clock"></i>
+            <strong>Pass ${escapeQrHtml(status)}</strong>
+            <small>${pendingPayment ? "Complete the downpayment to unlock your entry QR code." : "This reservation is no longer active."}</small>
+          </div>`;
+      const footer = hasPass
+        ? `
+          <small>Payment reference: <strong>${escapeQrHtml(reservation.payment_reference || reservation.booking_reference)}</strong></small>
+          <button type="button" class="btn btn-primary" onclick="downloadQrPass('${qrUrl}', '${reference}', 'Attraction-QR-Pass')">
+            <i data-lucide="download"></i> Download QR Pass
+          </button>`
+        : `<small>Reservation reference: <strong>${reference}</strong></small>`;
+
+      return `
+        <div class="pass-ticket-card">
+          <div class="pass-ticket-header attraction-theme">
+            <div>
+              <strong>Attraction Entry Pass</strong>
+              <p style="margin:2px 0 0;font-size:12px;">${title}</p>
+            </div>
+            <span class="pass-status-pill ${hasPass ? "" : "is-pending"}">${escapeQrHtml(status.toUpperCase())}</span>
+          </div>
+          ${statusMarkup}
+          <div class="pass-details-list">
+            ${renderPassRow("Visitor Name", escapeQrHtml(reservation.visitor_name))}
+            ${renderPassRow("Visit Date", escapeQrHtml(formatLongDate(reservation.visit_date)))}
+            ${renderPassRow("Visitors", Number(reservation.visitors))}
+            ${renderPassRow("Total Amount", formatPeso(reservation.total_amount))}
+            ${renderPassRow("Downpayment", formatPeso(reservation.downpayment_amount))}
+            ${renderPassRow("Remaining Balance", formatPeso(reservation.remaining_balance))}
+          </div>
+          <div class="pass-ticket-footer">${footer}</div>
+        </div>`;
+    })
+    .join("");
+
+  container.innerHTML = `<div class="qr-page-grid">${cards}</div>`;
   if (window.lucide) lucide.createIcons();
 }
 
@@ -226,7 +323,11 @@ async function renderAttractionQrPasses() {
 }
 
 async function renderAllQrPasses() {
-  await Promise.all([renderQrPass(), renderAttractionQrPasses()]);
+  await Promise.all([
+    renderQrPass(),
+    renderCatalogReservationPasses(),
+    renderAttractionQrPasses(),
+  ]);
 }
 
 // Called by modals.js / spot-reservation.js after a new reservation is saved.

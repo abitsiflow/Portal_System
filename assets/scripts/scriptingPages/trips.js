@@ -1,5 +1,5 @@
 /**
- * My Trips page — hotel reservations + post-stay feedback.
+ * My Trips page — hotel and catalog reservations + post-stay feedback.
  */
 
 const FEEDBACK_ELIGIBLE_STATUSES = ["partial", "paid"];
@@ -49,28 +49,83 @@ function feedbackControl(b, feedback) {
             data-feedback-hotel="${escapeHtml(b.hotel_name)}">Leave Feedback</button>`;
 }
 
+async function loadMyCatalogReservations() {
+  if (!window.sb) return [];
+  const { data, error } = await window.sb
+    .from("catalog_reservations")
+    .select("*")
+    .order("created_at", { ascending: false });
+
+  if (error) {
+    console.error("Failed to load attraction reservations:", error);
+    showToast("Unable to load your attraction reservations.");
+    return [];
+  }
+  return data || [];
+}
+
+function renderCatalogTrip(reservation) {
+  const paymentAction =
+    ["pending_payment", "pending"].includes(reservation.payment_status)
+      ? `<button type="button" class="btn btn-primary" onclick="openSpotPaymentByReference('${escapeHtml(reservation.booking_reference)}')">Pay Downpayment</button>`
+      : "";
+
+  return `
+    <div class="trip-card">
+      <span class="eyebrow">${escapeHtml(reservation.booking_reference)}</span>
+      <h3>${escapeHtml(reservation.catalog_title)}</h3>
+      <div class="trip-card-meta">
+        <p>Guest: <strong>${escapeHtml(reservation.visitor_name)}</strong></p>
+        <p>Visit date: ${formatStay(reservation.visit_date)}</p>
+        <p>Visitors: ${Number(reservation.visitors)}</p>
+        <p>Location: ${escapeHtml(reservation.location || "Not specified")}</p>
+      </div>
+      <div class="trip-card-meta">
+        <p>Total: <strong>${formatPeso(reservation.total_amount)}</strong></p>
+        <p>Downpayment: ${formatPeso(reservation.downpayment_amount)}</p>
+        <p>Remaining: ${formatPeso(reservation.remaining_balance)}</p>
+      </div>
+      <div class="trip-card-actions">
+        <span class="tag tag--teal">${escapeHtml(reservation.payment_status)}</span>
+        <a href="qr.html#catalogPasses" class="btn btn-secondary">View QR Pass</a>
+        ${paymentAction}
+      </div>
+    </div>`;
+}
+
 async function renderTrips() {
   const list = document.getElementById("tripsList");
   if (!list) return;
 
-  const [reservations, feedbackMap] = await Promise.all([
+  const [reservations, catalogReservations, feedbackMap] = await Promise.all([
     loadMyReservations(),
+    loadMyCatalogReservations(),
     loadMyFeedback(),
   ]);
 
-  if (reservations.length === 0) {
+  if (reservations.length === 0 && catalogReservations.length === 0) {
     list.innerHTML = `
       <div class="empty-panel">
         <h3>No Reservations Yet</h3>
-        <p>Your hotel reservations will appear here.</p>
-        <a href="explore.html" class="btn btn-primary">Explore Hotels</a>
+        <p>Your hotel and attraction reservations will appear here.</p>
+        <a href="explore.html" class="btn btn-primary">Explore Destinations</a>
       </div>`;
     return;
   }
 
-  list.innerHTML = reservations
-    .map(
-      (b) => `
+  const bookings = [
+    ...reservations.map((booking) => ({ booking, kind: "hotel" })),
+    ...catalogReservations.map((booking) => ({ booking, kind: "catalog" })),
+  ].sort(
+    (a, b) =>
+      new Date(b.booking.created_at).getTime() -
+      new Date(a.booking.created_at).getTime(),
+  );
+
+  list.innerHTML = bookings
+    .map(({ booking: b, kind }) => {
+      if (kind === "catalog") return renderCatalogTrip(b);
+      return `
       <div class="trip-card">
         <span class="eyebrow">${escapeHtml(b.booking_reference)}</span>
         <h3>${escapeHtml(b.hotel_name)}</h3>
@@ -89,8 +144,8 @@ async function renderTrips() {
           <a href="qr.html" class="btn btn-secondary">View QR Pass</a>
           ${feedbackControl(b, feedbackMap[b.booking_reference])}
         </div>
-      </div>`,
-    )
+      </div>`;
+    })
     .join("");
 }
 

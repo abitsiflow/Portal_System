@@ -258,6 +258,11 @@ body.sidebar-collapsed .logout-btn {
   border-radius: var(--radius-full);
 }
 
+.nav-item-badge.is-empty {
+  background: rgba(255, 255, 255, 0.14);
+  color: rgba(255, 255, 255, 0.78);
+}
+
 /* Sidebar Bottom Footer */
 .sidebar-footer {
   margin-top: auto;
