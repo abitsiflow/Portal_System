@@ -296,6 +296,10 @@ function renderSpotCard(spot) {
         </p>
 
         <div class="explore-card-actions">
+          <a href="hotels.html?${escapeExploreHtml(hotelSearchParams.toString())}" class="btn btn-secondary" style="flex:1; justify-content:center; text-decoration:none;">
+            <i data-lucide="hotel"></i>
+            Find Stays Nearby
+          </a>
           <button
             type="button"
             class="btn btn-primary"
@@ -305,10 +309,6 @@ function renderSpotCard(spot) {
             <i data-lucide="ticket"></i>
             Book Now
           </button>
-          <a href="hotels.html?${escapeExploreHtml(hotelSearchParams.toString())}" class="btn btn-secondary" style="flex:1; justify-content:center; text-decoration:none;">
-            <i data-lucide="hotel"></i>
-            Find Stays Nearby
-          </a>
         </div>
       </div>
     </article>
