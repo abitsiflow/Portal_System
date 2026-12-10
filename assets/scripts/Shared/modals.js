@@ -180,7 +180,7 @@ const MODALS_HTML = `
                   <svg class="date-icon" viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
                     <rect x="3" y="4" width="18" height="18" rx="2"/><path d="M16 2v4M8 2v4M3 10h18"/>
                   </svg>
-                  <input type="date" id="bookCheckIn" required aria-describedby="dateError" />
+                  <input type="date" id="bookCheckIn" required aria-describedby="dateError" onchange="onBookingDatesChanged()" oninput="onBookingDatesChanged()" />
                 </div>
                 <small>From 2:00 PM</small>
               </div>
@@ -198,7 +198,7 @@ const MODALS_HTML = `
                   <svg class="date-icon" viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
                     <rect x="3" y="4" width="18" height="18" rx="2"/><path d="M16 2v4M8 2v4M3 10h18"/>
                   </svg>
-                  <input type="date" id="bookCheckOut" required disabled aria-describedby="dateError" />
+                  <input type="date" id="bookCheckOut" required aria-describedby="dateError" onchange="onBookingDatesChanged()" oninput="onBookingDatesChanged()" />
                 </div>
                 <small>Until 12:00 PM</small>
               </div>
@@ -830,19 +830,18 @@ function openBookingModal(pairIndex, defaultPackage = "hotel_only") {
   nextRoomId = 1;
   addRoomSelection();
 
-  // Default dates: 14 days from today, 3 nights.
+  // Default check-in: 14 days from today. Check-out is chosen by the guest.
   const checkIn = new Date();
   checkIn.setDate(checkIn.getDate() + 14);
-  const checkOut = new Date(checkIn);
-  checkOut.setDate(checkIn.getDate() + 3);
 
   const fmt = (d) =>
     `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
 
   document.getElementById("bookCheckIn").value = fmt(checkIn);
-  document.getElementById("bookCheckOut").value = fmt(checkOut);
+  document.getElementById("bookCheckOut").value = ""; // clear any date left from the last time the modal was open
   document.getElementById("bookVisitDate").value = fmt(checkIn);
   setMinimumBookingDates();
+  onBookingDatesChanged();
 
   selectBookingPackage(defaultPackage);
 
@@ -859,6 +858,28 @@ function setMinimumBookingDates() {
   document.getElementById("bookCheckIn").min = minDate;
   document.getElementById("bookCheckOut").min = minDate;
   document.getElementById("bookVisitDate").min = minDate;
+}
+
+/* Runs whenever check-in or check-out changes: keeps check-out valid and refreshes the summary. */
+function onBookingDatesChanged() {
+  const checkInInput = document.getElementById("bookCheckIn");
+  const checkOutInput = document.getElementById("bookCheckOut");
+  if (!checkInInput || !checkOutInput) return;
+
+  if (checkInInput.value) {
+    // Earliest possible check-out is the day after check-in.
+    const nextDay = new Date(`${checkInInput.value}T00:00:00`);
+    nextDay.setDate(nextDay.getDate() + 1);
+    checkOutInput.min =
+      `${nextDay.getFullYear()}-${String(nextDay.getMonth() + 1).padStart(2, "0")}-${String(nextDay.getDate()).padStart(2, "0")}`;
+
+    // If check-in moved past the chosen check-out, clear it so the guest re-picks.
+    if (checkOutInput.value && checkOutInput.value <= checkInInput.value) {
+      checkOutInput.value = "";
+    }
+  }
+
+  updateBookingSummary();
 }
 
 function closeBookingModal() {
@@ -938,7 +959,9 @@ function updateBookingSummary() {
     0,
   );
   $("summaryNightsGuests").textContent =
-    `${Math.max(0, nights)} Nights · ${roomLines.length} Rooms · ${totalGuests} Guests`;
+    !checkInValue || !checkOutValue
+      ? "Select your check-out date"
+      : `${Math.max(0, nights)} Nights · ${roomLines.length} Rooms · ${totalGuests} Guests`;
 
   if (nights <= 0 || roomLines.length === 0) {
     [

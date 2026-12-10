@@ -98,11 +98,11 @@
           <div class="booking-form-grid">
             <div class="explore-field">
               <label for="spotGuestName">Full Name</label>
-              <input type="text" id="spotGuestName" readonly />
+              <input type="text" id="spotGuestName" placeholder="Enter your full name" required />
             </div>
             <div class="explore-field">
               <label for="spotGuestEmail">Email Address</label>
-              <input type="email" id="spotGuestEmail" readonly />
+              <input type="email" id="spotGuestEmail" placeholder="example@email.com" required />
             </div>
           </div>
           <small style="color: var(--muted)">This reservation is booked under your logged-in account.</small>
@@ -113,12 +113,13 @@
           <div class="booking-form-grid">
             <div class="explore-field">
               <label for="spotVisitDate">Visit Date</label>
-              <input type="date" id="spotVisitDate" required />
+              <input type="date" id="spotVisitDate" required
+                     onchange="updateSpotSummary()" oninput="updateSpotSummary()" />
             </div>
             <div class="explore-field">
               <label for="spotVisitors">Number of Visitors</label>
               <input type="number" id="spotVisitors" min="1" max="50" value="1" required
-                     oninput="updateSpotSummary()" />
+                     oninput="updateSpotSummary()" onchange="updateSpotSummary()" />
             </div>
           </div>
         </div>
@@ -130,6 +131,7 @@
             <span>Attraction Reservation</span>
             <span id="spotSumVisitors">1 Visitor</span>
           </div>
+          <div class="summary-row"><span>Visit Date:</span><span id="spotSumDate">Not specified</span></div>
           <div class="summary-row"><span>Subtotal:</span><span id="spotSumSubtotal">\u20B10.00</span></div>
           <div class="summary-row"><span>VAT (12%):</span><span id="spotSumVat">\u20B10.00</span></div>
           <div class="summary-row total">
@@ -354,13 +356,15 @@
 
     $("spotSumVisitors").textContent =
       `${visitors} Visitor${visitors === 1 ? "" : "s"} \u00D7 ${peso(state.fee)}`;
+    $("spotSumDate").textContent = longDate($("spotVisitDate").value);
     $("spotSumSubtotal").textContent = peso(subtotal);
     $("spotSumVat").textContent = peso(vat);
     $("spotSumTotal").textContent = peso(total);
     $("spotSumDown").textContent = peso(down);
     $("spotSumRemaining").textContent = peso(remaining);
 
-    const isFree = total === 0;
+    // Free means the attraction itself has no fee (an empty visitors box is not "free").
+    const isFree = state.fee <= 0;
     $("spotConfirmBtn").textContent = isFree
       ? "Confirm Free Reservation"
       : "Reserve & Proceed to Payment";
@@ -586,4 +590,4 @@
   window.updateSpotSummary = updateSpotSummary;
   window.submitSpotReservation = submitSpotReservation;
   window.submitSpotPayment = submitSpotPayment;
-})();
+})(); 
